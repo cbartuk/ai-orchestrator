@@ -1,6 +1,7 @@
 """Provider-neutral contract. The runner knows only this module, so a provider can be replaced."""
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import subprocess
@@ -11,19 +12,36 @@ from typing import Any, Callable, Protocol
 
 from ..errors import ConfigError
 from ..policy import agent_env
+from ..process import ProcessResult, recover_output
 from ..quota import PROTOCOL, ErrorInfo
 from ..schema import SchemaError, load_schema, validate
 
 
 @dataclass
+class Isolation:
+    """What a confined model process may see besides its working directory."""
+    git_dir: Path
+    hidden: list[Path] = field(default_factory=list)     # original checkout, controller state
+    frozen: list[Path] = field(default_factory=list)     # generated output: visible but read-only
+
+
+@dataclass
 class AgentRequest:
-    op: str                       # plan | review | decision | next_level | implement
+    op: str                       # plan | review | decision | next_level | implement | audit | acceptance
     prompt: str
     cwd: Path
     schema: str
     timeout: float
     log_base: Path
     resume_session: str | None = None
+    fork: bool = False            # continue resume_session in a copy with a new id (operator-approved)
+    read_only: bool = False
+    isolation: Isolation | None = None
+    # Called while the process runs, as soon as the provider names its session: (id, cwd or None).
+    # Raising aborts the call.
+    on_session: Callable[[str, str | None], None] | None = None
+    on_spawn: Callable[[dict], None] | None = None
+    on_compaction: Callable[[], None] | None = None
 
 
 @dataclass
@@ -36,12 +54,22 @@ class AgentResult:
     # Set when the provider said this call was already served from paid extra usage.
     extra_usage_until: datetime | None = None
     extra_usage: bool = False
+    hidden_files: list[str] = field(default_factory=list)   # ignored files the worker wrote; quarantined
 
 
 class Adapter(Protocol):
     name: str
 
     def run(self, request: AgentRequest, should_stop: Callable[[], bool]) -> AgentResult: ...
+
+
+def completed_before_crash(adapter: Any, request: AgentRequest) -> AgentResult | None:
+    """Result of a call that finished although the controller died before reading it."""
+    output = recover_output(request.log_base)
+    if output is None:
+        return None
+    result = adapter.parse(ProcessResult(0, *output, 0.0), request)
+    return result if result.error is None else None
 
 
 def parse_jsonl(text: str) -> list[dict]:
@@ -70,6 +98,12 @@ def int_usage(raw: Any) -> dict[str, int]:
     if not isinstance(raw, dict):
         return {}
     return {k: v for k, v in raw.items() if type(v) is int and k.endswith("_tokens")}
+
+
+def account_id(provider: str, *parts: object) -> str:
+    """Fingerprint that distinguishes accounts without revealing them."""
+    raw = "\0".join(str(p) for p in parts)
+    return f"{provider}-{hashlib.sha256(raw.encode()).hexdigest()[:16]}"
 
 
 def cli_output(argv: list[str]) -> tuple[int, str]:

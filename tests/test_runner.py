@@ -11,7 +11,7 @@ from tests.helpers import (T0, Base, done, failure, git, hours, plan, sequence, 
 class HappyPath(Base):
     def test_two_tasks_complete(self):
         status = self.go()
-        self.assertEqual(status["status"], "COMPLETE", status["stop_reason"])
+        self.assertEqual(status["status"], "ROADMAP_COMPLETE", status["stop_reason"])
         self.assertEqual(status["tasks"], {"T1": "REVIEWED", "T2": "REVIEWED"})
         self.assertEqual(self.ops(), ["plan", "implement:T1", "implement:T2", "review:milestone:M1", "next_level"])
         self.assertEqual(git(self.wt, "status", "--porcelain"), "")
@@ -36,18 +36,18 @@ class HappyPath(Base):
 
     def test_everything_already_done(self):
         self.plan = plan({})
-        self.assertEqual(self.go()["status"], "COMPLETE")
+        self.assertEqual(self.go()["status"], "ROADMAP_COMPLETE")
         self.assertEqual(self.claude.requests, [])
 
     def test_rerun_after_complete_is_a_noop(self):
         self.go()
         calls = len(self.ops())
-        self.assertEqual(self.orch.run(self.run_id)["status"], "COMPLETE")
+        self.assertEqual(self.orch.run(self.run_id)["status"], "ROADMAP_COMPLETE")
         self.assertEqual(len(self.ops()), calls)
 
     def test_pilot_limit_then_resume(self):
         self.assertEqual(self.go(max_tasks=1)["tasks"], {"T1": "VERIFIED", "T2": "PENDING"})
-        self.assertEqual(self.orch.run(self.run_id)["status"], "COMPLETE")
+        self.assertEqual(self.orch.run(self.run_id)["status"], "ROADMAP_COMPLETE")
         self.assertEqual(self.ops().count("implement:T1"), 1)
 
 
@@ -144,7 +144,7 @@ class WorkerFailures(Base):
     def test_failed_check_is_fed_back(self):
         self.worker = sequence(lambda r: (write(r, "src/T1/a.txt", "bad\n"), done("T1"))[1],
                                lambda r: (write(r, "src/T1/a.txt"), done("T1"))[1])
-        self.assertEqual(self.go()["status"], "COMPLETE")
+        self.assertEqual(self.go()["status"], "ROADMAP_COMPLETE")
         self.assertIn("exit code 1", self.claude.requests[1].prompt)
         self.assertIn("uncommitted partial work", self.claude.requests[1].prompt)
         self.assertEqual(self.claude.requests[1].resume_session, "fake-1")
@@ -167,7 +167,7 @@ class WorkerFailures(Base):
         self.worker = sequence(self.always_bad, self.always_bad, self.always_bad,
                                lambda r: (write(r, "src/T1/a.txt"), done("T1"))[1])
         self.decider = lambda r: {"decision": "RETRY_WITH_GUIDANCE", "guidance": "use plan B"}
-        self.assertEqual(self.go()["status"], "COMPLETE")
+        self.assertEqual(self.go()["status"], "ROADMAP_COMPLETE")
         self.assertIn("use plan B", self.claude.requests[3].prompt)
 
     def test_guidance_is_given_once(self):
@@ -181,7 +181,7 @@ class WorkerFailures(Base):
         self.worker = self.always_bad
         self.go()
         self.worker = lambda r: (write(r, "src/T1/a.txt"), done("T1"))[1]
-        self.assertEqual(self.orch.run(self.run_id, retry_blocked=True)["status"], "COMPLETE")
+        self.assertEqual(self.orch.run(self.run_id, retry_blocked=True)["status"], "ROADMAP_COMPLETE")
 
     def test_independent_task_continues_after_blocker(self):
         self.plan = plan({"M1": [task("T1"), task("T2", ["T1"])], "M2": [task("T3")]})
@@ -193,7 +193,7 @@ class WorkerFailures(Base):
 
     def test_malformed_result_is_a_failed_attempt(self):
         self.worker = sequence({"oops": 1}, lambda r: (write(r, "src/T1/a.txt"), done("T1"))[1])
-        self.assertEqual(self.go()["status"], "COMPLETE")
+        self.assertEqual(self.go()["status"], "ROADMAP_COMPLETE")
         self.assertEqual(self.state().tasks["T1"].total_attempts, 2)
 
     def test_out_of_scope_changes_are_reverted(self):
@@ -204,14 +204,14 @@ class WorkerFailures(Base):
             write(r, "ROADMAP.md", "all done\n")
             return done("T1")
         self.worker = sequence(sneaky, lambda r: done("T1"))
-        self.assertEqual(self.go()["status"], "COMPLETE")
+        self.assertEqual(self.go()["status"], "ROADMAP_COMPLETE")
         self.assertEqual(git(self.wt, "diff", "--name-only", "main", "HEAD"), "src/T1/a.txt")
         self.assertIn("package.json", self.claude.requests[1].prompt)
 
     def test_deletions_are_scoped(self):
         self.plan = plan({"M1": [task("T1", paths=["src/**"])]})
         self.worker = sequence(done("T1", files_to_delete=["README.md"]), done("T1", files_to_delete=["src/old.txt"]))
-        self.assertEqual(self.go()["status"], "COMPLETE")
+        self.assertEqual(self.go()["status"], "ROADMAP_COMPLETE")
         self.assertEqual(git(self.wt, "diff", "--name-status", "main", "HEAD"), "D\tsrc/old.txt")
 
     def test_symlink_out_of_worktree_refused(self):
@@ -225,7 +225,7 @@ class WorkerFailures(Base):
 
     def test_no_change_claim_needs_confirmation(self):
         self.worker = lambda r: done("T1")
-        self.assertEqual(self.go()["status"], "COMPLETE")
+        self.assertEqual(self.go()["status"], "ROADMAP_COMPLETE")
         self.assertEqual(len(self.claude.requests), 2)
         self.assertTrue(self.state().tasks["T1"].no_change)
 
@@ -236,7 +236,7 @@ class WorkerFailures(Base):
                 return AgentResult(data=done("T1"), denials=[tool])
             return run
         self.worker = sequence(result("Edit"), result("Read"))
-        self.assertEqual(self.go()["status"], "COMPLETE")
+        self.assertEqual(self.go()["status"], "ROADMAP_COMPLETE")
         self.assertEqual(len(self.claude.requests), 2)
 
     def test_turn_limit_continues_while_progressing(self):
@@ -246,7 +246,7 @@ class WorkerFailures(Base):
             write(r, "src/T1/a.txt", f"good {next(count)}\n")
             return failure("TURN_LIMIT", session_id="s1")
         self.worker = sequence(*[step] * 6, lambda r: done("T1"))
-        self.assertEqual(self.go()["status"], "COMPLETE")
+        self.assertEqual(self.go()["status"], "ROADMAP_COMPLETE")
         self.assertEqual(self.state().tasks["T1"].total_attempts, 1)
         self.assertEqual(self.claude.requests[3].resume_session, "s1")
 
@@ -258,13 +258,13 @@ class WorkerFailures(Base):
     def test_lost_session_falls_back_to_fresh_one(self):
         self.worker = sequence(self.always_bad, failure("UNKNOWN", message="No conversation found with session ID: x"),
                                lambda r: (write(r, "src/T1/a.txt"), done("T1"))[1])
-        self.assertEqual(self.go()["status"], "COMPLETE")
+        self.assertEqual(self.go()["status"], "ROADMAP_COMPLETE")
         self.assertIsNone(self.claude.requests[2].resume_session)
 
     def test_generated_files_are_not_committed(self):
         self.config.verification[0].argv = ["python3", "-c", "open('junk.txt','w').write('x'); "
                                             "open('README.md','w').write('x')"]
-        self.assertEqual(self.go()["status"], "COMPLETE")
+        self.assertEqual(self.go()["status"], "ROADMAP_COMPLETE")
         self.assertEqual(git(self.wt, "diff", "--name-only", "main", "HEAD"), "src/T1/a.txt")
 
     def test_check_timeout_is_failure(self):
@@ -284,7 +284,7 @@ class WorkerFailures(Base):
         self.assertEqual(self.go()["status"], "HUMAN_REQUIRED")
         self.assertEqual(self.orch.run(self.run_id)["status"], "HUMAN_REQUIRED")  # still inconsistent
         self.worker = lambda r: (write(r, "src/T1/b.txt"), done("T1"))[1]
-        self.assertEqual(self.orch.run(self.run_id, accept_head=True)["status"], "COMPLETE")
+        self.assertEqual(self.orch.run(self.run_id, accept_head=True)["status"], "ROADMAP_COMPLETE")
         self.assertEqual(len(self.state().operator_commits), 1)
 
 
@@ -298,7 +298,7 @@ class ProviderErrors(Base):
                 self.assertEqual(status["status"], "HUMAN_REQUIRED")
                 self.assertEqual(len(self.claude.requests), 1)
         self.worker = lambda r: (write(r, f"src/{task_id(r)}/a.txt"), done(task_id(r)))[1]
-        self.assertEqual(self.orch.run(self.run_id)["status"], "COMPLETE")
+        self.assertEqual(self.orch.run(self.run_id)["status"], "ROADMAP_COMPLETE")
 
     def test_transient_is_bounded(self):
         self.worker = lambda r: failure("TRANSIENT")
@@ -314,7 +314,7 @@ class Quota(Base):
             return failure("QUOTA", hours(4), session_id="abc")
         self.worker = sequence(cut_off, lambda r: (write(r, f"src/{task_id(r)}/a.txt"), done(task_id(r)))[1])
         status = self.go()
-        self.assertEqual(status["status"], "COMPLETE")
+        self.assertEqual(status["status"], "ROADMAP_COMPLETE")
         self.assertGreaterEqual(self.clock.time, hours(4))
         self.assertEqual(len(self.clock.sleeps), 1)
         self.assertEqual(self.claude.requests[1].resume_session, "abc")
@@ -337,14 +337,14 @@ class Quota(Base):
         self.clock.on_sleep = None
         self.clock.time = hours(1)
         self.orch = self.new_orchestrator()
-        self.assertEqual(self.orch.run(self.run_id)["status"], "COMPLETE")
+        self.assertEqual(self.orch.run(self.run_id)["status"], "ROADMAP_COMPLETE")
         self.assertGreaterEqual(self.clock.time, hours(4))
         self.assertEqual(self.ops().count("implement:T1"), 2)
 
     def test_weekly_exhaustion_without_reset_has_no_tight_loop(self):
         week = T0 + timedelta(days=7)
         self.reviewer = lambda r: failure("QUOTA") if self.clock.time < week else verdict()
-        self.assertEqual(self.go()["status"], "COMPLETE")
+        self.assertEqual(self.go()["status"], "ROADMAP_COMPLETE")
         self.assertLess(self.ops().count("review:milestone:M1"), 35)
         self.assertGreaterEqual(min(self.clock.sleeps), 1800)
 
@@ -355,7 +355,7 @@ class Quota(Base):
         self.clock.on_sleep = lambda target: snapshots.append(
             ({t.id: t.status for t in self.state().tasks.values()}, self.state().status,
              {r.id: (r.status, r.base, r.head) for r in self.state().reviews.values()}))
-        self.assertEqual(self.go()["status"], "COMPLETE")
+        self.assertEqual(self.go()["status"], "ROADMAP_COMPLETE")
         tasks, status, reviews = snapshots[0]
         self.assertEqual(tasks, {"T1": "VERIFIED", "T2": "PENDING", "T3": "VERIFIED"})
         self.assertEqual(status, "WAITING_FOR_QUOTA")
@@ -372,7 +372,7 @@ class Quota(Base):
         self.worker = lambda r: failure("QUOTA", hours(6)) if task_id(r) == "T2" and self.clock.time < hours(6) \
             else (write(r, f"src/{task_id(r)}/a.txt"), done(task_id(r)))[1]
         self.reviewer = sequence(failure("QUOTA", hours(2)), verdict())
-        self.assertEqual(self.go()["status"], "COMPLETE")
+        self.assertEqual(self.go()["status"], "ROADMAP_COMPLETE")
         self.assertEqual(self.ops()[1:6], ["implement:T1", "review:milestone:M1", "implement:T2",
                                            "review:milestone:M1", "implement:T2"])
 
@@ -382,7 +382,8 @@ class Quota(Base):
             extra = self.clock.time < hours(2)
             return AgentResult(data=done(task_id(r)), extra_usage=extra, extra_usage_until=hours(2))
         self.worker = worker
-        self.assertEqual(self.go()["status"], "COMPLETE")
+        self.config.on_overage = "wait"
+        self.assertEqual(self.go()["status"], "ROADMAP_COMPLETE")
         self.assertGreaterEqual(self.clock.time, hours(2))
         self.assertEqual(self.ops().count("implement:T1"), 1)
 
@@ -392,7 +393,7 @@ class Reviews(Base):
         self.reviewer = sequence(verdict("CHANGES_REQUIRED", ("T1", "major")), verdict())
         self.worker = lambda r: (write(r, f"src/{task_id(r)}/a.txt", f"good {len(self.claude.requests)}\n"),
                                  done(task_id(r)))[1]
-        self.assertEqual(self.go()["status"], "COMPLETE")
+        self.assertEqual(self.go()["status"], "ROADMAP_COMPLETE")
         self.assertEqual(self.ops().count("implement:T1"), 2)
         self.assertEqual(self.ops().count("implement:T2"), 1)
         self.assertIn("fix it", self.claude.requests[2].prompt)
@@ -428,12 +429,12 @@ class Reviews(Base):
 
     def test_high_risk_task_reviewed_before_dependents(self):
         self.plan = plan({"M1": [task("T1", risk="high"), task("T2", ["T1"])]})
-        self.assertEqual(self.go()["status"], "COMPLETE")
+        self.assertEqual(self.go()["status"], "ROADMAP_COMPLETE")
         self.assertEqual(self.ops()[1:5], ["implement:T1", "review:task:T1", "implement:T2", "review:milestone:M1"])
 
     def test_single_high_risk_task_is_reviewed_once(self):
         self.plan = plan({"M1": [task("T1", risk="high")], "M2": [task("T2", ["T1"])]})
-        self.assertEqual(self.go()["status"], "COMPLETE")
+        self.assertEqual(self.go()["status"], "ROADMAP_COMPLETE")
         self.assertEqual([o for o in self.ops() if o.startswith("review")], ["review:task:T1", "review:milestone:M2"])
 
     def test_codex_writing_is_detected(self):
@@ -452,7 +453,7 @@ class Recovery(Base):
         self.assertTrue((self.wt / "src/T1/half.txt").exists())
         self.assertIn("yarım çalışma", self.orch.report(self.run_id))
         self.worker = ok
-        self.assertEqual(self.orch.run(self.run_id)["status"], "COMPLETE")
+        self.assertEqual(self.orch.run(self.run_id)["status"], "ROADMAP_COMPLETE")
 
     def crash(self, where):
         """Simulate SIGKILL: nothing after `where` runs, not even the state save on the way out."""
@@ -474,7 +475,7 @@ class Recovery(Base):
         self.crash(mock.patch("time.time"))
         self.store.state_file.write_text(frozen["state"])
         self.worker = ok
-        self.assertEqual(self.orch.run(self.run_id)["status"], "COMPLETE")
+        self.assertEqual(self.orch.run(self.run_id)["status"], "ROADMAP_COMPLETE")
         self.assertIn("uncommitted partial work", self.claude.requests[1].prompt)
 
     def test_kill_between_commit_and_state_save(self):
@@ -483,14 +484,14 @@ class Recovery(Base):
         self.crash(mock.patch.object(runner.Runner, "_checkpointed", side_effect=KeyboardInterrupt))
         self.assertEqual(self.state().inflight["op"], "checkpoint")
         self.assertNotEqual(self.state().head, git(self.wt, "rev-parse", "HEAD"))
-        self.assertEqual(self.orch.run(self.run_id)["status"], "COMPLETE")
+        self.assertEqual(self.orch.run(self.run_id)["status"], "ROADMAP_COMPLETE")
         self.assertEqual(self.ops().count("implement:T1"), 1)
 
     def test_kill_before_commit(self):
         from orchestrator import gitops
         self.ready()
         self.crash(mock.patch.object(gitops.Git, "advance", side_effect=KeyboardInterrupt))
-        self.assertEqual(self.orch.run(self.run_id)["status"], "COMPLETE")
+        self.assertEqual(self.orch.run(self.run_id)["status"], "ROADMAP_COMPLETE")
         self.assertEqual(self.ops().count("implement:T1"), 1)  # verified again, not developed again
 
     def test_kill_during_verification(self):
@@ -505,7 +506,7 @@ class Recovery(Base):
         self.crash(mock.patch.object(runner, "run_process", die))
         (self.wt / "generated.txt").write_text("junk")
         self.store.state_file.write_text(frozen["state"])
-        self.assertEqual(self.orch.run(self.run_id)["status"], "COMPLETE")
+        self.assertEqual(self.orch.run(self.run_id)["status"], "ROADMAP_COMPLETE")
         self.assertEqual(self.ops().count("implement:T1"), 1)
 
     def test_foreign_changes_refused(self):
@@ -515,7 +516,7 @@ class Recovery(Base):
         self.assertEqual(status["status"], "HUMAN_REQUIRED")
         self.assertTrue((self.wt / "foreign.txt").exists())
         (self.wt / "foreign.txt").unlink()
-        self.assertEqual(self.orch.run(self.run_id)["status"], "COMPLETE")
+        self.assertEqual(self.orch.run(self.run_id)["status"], "ROADMAP_COMPLETE")
 
     def test_foreign_commit_refused(self):
         self.go(max_tasks=1)

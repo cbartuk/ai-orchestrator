@@ -1,47 +1,102 @@
-"""Codex CLI adapter: always read-only, prompt on stdin, JSONL events on stdout."""
+"""Codex CLI adapter: always read-only, prompt on stdin, JSONL events on stdout.
+
+agent_isolation="strict" replaces `--sandbox read-only`, which lets commands read everything the user can
+read (including ~/.codex/auth.json), by a permission profile that only shows the worktree and Git
+metadata. Both cannot be combined: `--sandbox` wins and the profile is silently ignored. `verify-isolation`
+proves on the installed version that the profile is really applied, also when a session that was started
+with other permissions is resumed.
+"""
 from __future__ import annotations
 
 import json
+import os
+import shutil
+from pathlib import Path
 from typing import Callable
 
+from ..errors import ConfigError
 from ..policy import Config, agent_env
-from ..process import run_process
+from ..process import ProcessResult, run_process
 from ..quota import PROTOCOL, TIMEOUT, ErrorInfo, classify
 from ..schema import schema_path
 from ..state import utcnow
-from .base import (AgentRequest, AgentResult, checked, cli_output, int_usage, parse_jsonl,
-                   require_flags)
+from .base import (AgentRequest, AgentResult, account_id, checked, cli_output, completed_before_crash,
+                   int_usage, parse_jsonl, require_flags)
 
 
 class CodexAdapter:
     name = "codex"
 
-    def __init__(self, config: Config):
+    def __init__(self, config: Config, *, env: dict[str, str] | None = None, extra: list[str] | None = None):
         self.config = config
+        self.env = agent_env() if env is None else env
+        self.extra = extra or []
+
+    def _package(self) -> Path:
+        """Codex re-executes itself inside its sandbox, so its own files must be visible there."""
+        found = shutil.which(self.config.codex_bin, path=self.env.get("PATH"))
+        if not found:
+            raise ConfigError(f"Komut bulunamadı: {self.config.codex_bin}")
+        binary = Path(found).resolve()
+        return binary.parent.parent if binary.suffix == ".js" else binary.parent
+
+    def _permissions(self, request: AgentRequest) -> list[str]:
+        if self.config.agent_isolation == "none" or request.isolation is None:
+            return ["--sandbox", "read-only"]
+        visible = [request.cwd, request.isolation.git_dir, self._package(),
+                   *(Path(p).expanduser().absolute() for p in self.config.agent_readonly_paths)]
+        table = ", ".join(f"{json.dumps(str(p), ensure_ascii=False)} = \"read\"" for p in dict.fromkeys(visible))
+        return ["-c", 'default_permissions="orchestrator"',
+                "-c", f'permissions.orchestrator={{filesystem={{":minimal" = "read", {table}}}}}']
 
     def argv(self, request: AgentRequest) -> list[str]:
-        args = [self.config.codex_bin, "exec", "--sandbox", "read-only", "--json", "--color", "never",
-                "--no-subagents", "--ignore-rules"]
+        # Options must precede `resume`: that subcommand has neither --sandbox nor --cd, and without them
+        # Codex reuses the directory and the permissions the session had before.
+        args = [self.config.codex_bin, "exec", *self._permissions(request), "--json", "--color", "never",
+                "--ignore-rules", "-c", 'approval_policy="never"', "-c", 'web_search="disabled"',
+                "-c", "features.multi_agent=false"]
+        if not request.resume_session:
+            args.append("--no-subagents")  # refused together with resume and fork
         if self.config.codex_ignore_user_config:
             args.append("--ignore-user-config")
         if self.config.codex_model:
             args += ["--model", self.config.codex_model]
-        return [*args, "--output-schema", str(schema_path(request.schema)),
-                "--cd", str(request.cwd), "-"]
+        args += [*self.extra, "--output-schema", str(schema_path(request.schema)), "--cd", str(request.cwd)]
+        if request.resume_session:
+            args += ["fork" if request.fork else "resume", request.resume_session]
+        return [*args, "-"]
 
-    def preflight(self) -> dict:
+    def preflight(self, resume: bool = False) -> dict:
         _, version = cli_output([self.config.codex_bin, "--version"])
         _, help_text = cli_output([self.config.codex_bin, "exec", "--help"])
         require_flags("codex", help_text, ["--sandbox", "read-only", "--json", "--color",
                                            "--no-subagents", "--ignore-rules", "--ignore-user-config",
                                            "--model", "--output-schema", "--cd"])
+        if resume:
+            for sub in ("resume", "fork"):
+                _, text = cli_output([self.config.codex_bin, "exec", sub, "--help"])
+                require_flags(f"codex exec {sub}", text, ["SESSION_ID", "--output-schema", "--json"])
         code, status = cli_output([self.config.codex_bin, "login", "status"])
-        return {"version": version.strip(), "subscription": code == 0 and "ChatGPT" in status}
+        # The CLI does not print the account, and auth.json is not ours to read: one login per CODEX_HOME.
+        home = self.env.get("CODEX_HOME") or os.path.join(self.env.get("HOME", ""), ".codex")
+        return {"version": version.strip(), "subscription": code == 0 and "ChatGPT" in status,
+                "account": account_id("codex", os.path.realpath(home))}
 
     def run(self, request: AgentRequest, should_stop: Callable[[], bool]) -> AgentResult:
-        done = run_process(self.argv(request), cwd=request.cwd, env=agent_env(),
-                           timeout=request.timeout, log_base=request.log_base,
-                           stdin_text=request.prompt, should_stop=should_stop)
+        def on_line(line: str) -> None:
+            for event in parse_jsonl(line):
+                if event.get("type") == "thread.started" and request.on_session:
+                    request.on_session(str(event.get("thread_id")), None)
+
+        done = run_process(self.argv(request), cwd=request.cwd, env=self.env, timeout=request.timeout,
+                           log_base=request.log_base, stdin_text=request.prompt, should_stop=should_stop,
+                           on_line=on_line, on_spawn=request.on_spawn)
+        return self.parse(done, request)
+
+    def recover(self, request: AgentRequest) -> AgentResult | None:
+        return completed_before_crash(self, request)
+
+    def parse(self, done: ProcessResult, request: AgentRequest) -> AgentResult:
         result = AgentResult()
         final, completed, errors = None, False, []
         for event in parse_jsonl(done.stdout):

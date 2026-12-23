@@ -3,19 +3,192 @@
   "additionalProperties": false,
   "required": [
     "decision",
-    "guidance"
+    "guidance",
+    "base_revision",
+    "decisions"
   ],
   "properties": {
     "decision": {
       "type": "string",
       "enum": [
         "RETRY_WITH_GUIDANCE",
+        "REPLAN",
         "BLOCKED",
         "HUMAN_REQUIRED"
       ]
     },
     "guidance": {
       "type": "string"
+    },
+    "base_revision": {
+      "type": "integer"
+    },
+    "decisions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "decision_id",
+          "type",
+          "rationale",
+          "evidence",
+          "task_ids",
+          "tasks",
+          "order",
+          "evidence_paths"
+        ],
+        "properties": {
+          "decision_id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "ADD_TASK",
+              "UPDATE_TASK",
+              "REPRIORITIZE",
+              "SPLIT_TASK",
+              "CANCEL_TASK",
+              "REJECT",
+              "ACCEPT",
+              "BLOCKED",
+              "HUMAN_REQUIRED"
+            ]
+          },
+          "rationale": {
+            "type": "string"
+          },
+          "evidence": {
+            "type": "string"
+          },
+          "task_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
+            }
+          },
+          "tasks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "id",
+                "title",
+                "description",
+                "dependencies",
+                "allowed_paths",
+                "acceptance_criteria",
+                "verification_ids",
+                "risk",
+                "risk_flags",
+                "milestone_id",
+                "milestone_title",
+                "requirement_ids",
+                "requires"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "description": {
+                  "type": "string"
+                },
+                "dependencies": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
+                  }
+                },
+                "allowed_paths": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "acceptance_criteria": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "verification_ids": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
+                  }
+                },
+                "risk": {
+                  "type": "string",
+                  "enum": [
+                    "low",
+                    "medium",
+                    "high"
+                  ]
+                },
+                "risk_flags": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "milestone_id": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
+                },
+                "milestone_title": {
+                  "type": "string"
+                },
+                "requirement_ids": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
+                  }
+                },
+                "requires": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "enum": [
+                      "NEW_PRODUCT_FEATURE",
+                      "PAID_SERVICE",
+                      "PRODUCTION",
+                      "DESTRUCTIVE",
+                      "REMOTE_PUSH",
+                      "NEW_DEPENDENCY",
+                      "NETWORK",
+                      "PERMISSION"
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "order": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
+            }
+          },
+          "evidence_paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      }
     }
   }
 }

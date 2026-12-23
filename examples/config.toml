@@ -1,24 +1,38 @@
 # ai-orchestrator yapılandırması. Projeye göre kopyalayıp düzenleyin; hedef deponun DIŞINDA tutun.
-# Plan üretilirken içeriği sabitlenir ve plan hash'ine dahil edilir: sonradan değişiklik yeni plan ister.
+# Plan veya devralma hazırlanırken içeriği sabitlenir ve onay hash'ine dahil edilir: sonradan değişiklik yeni onay ister.
 
-# Güvenlik kilidi: README'yi ve duman testini tamamlayana kadar false bırakın.
+# Güvenlik kilidi: README'deki kontrolleri tamamlayana kadar false bırakın.
 enable_real_adapters = false
 
-# --- Sınırlar (çağrı/token kotası değildir; yalnızca hatalı döngüleri keser) ---
-max_worker_attempts_per_task = 3
-max_review_repair_rounds = 1
-claude_max_turns_per_call = 20        # dolunca görev ilerliyorsa aynı oturumla sürdürülür
-worker_timeout_seconds = 1800
-review_timeout_seconds = 600
-plan_timeout_seconds = 1800
-
-# --- Politika ---
+# --- Yetki zarfı: modellerin aşamayacağı sınırlar ---
+# Ürünün "bitti" sayılması için ölçütler; nihai kabulde Codex her birini kanıtla değerlendirir.
+product_acceptance = []               # örn. ["Kullanıcı parolasını sıfırlayabilir"]
+out_of_scope = []                     # örn. ["Ödeme sistemi", "Mobil uygulama"]
+allowed_paths = ["**"]                # görevler yalnızca bu yollarda çalışabilir
+protected_paths = []                  # worker'ın asla değiştiremeyeceği ek yollar (glob)
+autonomous_risk = "high"              # Codex'in size sormadan ekleyebileceği en yüksek görev riski: low|medium|high
+dynamic_planning = true               # Codex onaylı amaç içinde görev ekleyip düzenleyebilir
+roadmap_trace_strict = true           # her yol haritası satırı izlenmek zorunda
 require_human_plan_approval = true    # false kabul edilmez
 allow_remote_push = false             # true kabul edilmez
 allow_deploy = false                  # true kabul edilmez
 allow_dependency_changes = false      # package.json, pyproject.toml vb. değişebilir mi?
-allow_extra_usage = false             # Claude'un ücretli ek kullanımına geçilirse kotayı bekle
-protected_paths = []                  # worker'ın asla değiştiremeyeceği ek yollar (glob)
+
+# --- Ücretli kullanım ---
+allow_extra_usage = false             # true: ücretli ek kullanım bilerek kabul edilir
+on_overage = "stop"                   # ücretli kullanım görülürse: stop (dur ve sor) | wait (kota yenilenmesini bekle)
+
+# --- Sınırlar (çağrı/token kotası değildir; yalnızca sonuçsuz döngüleri keser) ---
+max_worker_attempts_per_task = 3
+max_command_rounds_per_attempt = 12   # bir denemede en fazla kaç kez komut istenebilir
+max_review_repair_rounds = 1
+max_replans_per_task = 2
+max_quality_cycles = 3                # nihai kapı/denetim/onarım döngüsü
+max_transient_retries = 5
+claude_max_turns_per_call = 20        # dolunca görev ilerliyorsa aynı oturumla sürdürülür
+worker_timeout_seconds = 1800
+review_timeout_seconds = 600
+plan_timeout_seconds = 1800
 
 # --- Codex'i az kullan ---
 consult_codex_on_blocker = true       # takılan görev başına en fazla bir danışma
@@ -34,24 +48,87 @@ codex_model = ""
 codex_ignore_user_config = true
 claude_bin = "claude"
 claude_model = ""
+worktree_root = ""                    # boş = ~/.local/share/ai-orchestrator/worktrees
 
-# --- Test/kurulum komutlarının sandbox'ı ---
-sandbox_mode = "bwrap"
-# Ev dizini gizlidir. Araçlar oradaysa salt okunur açın, örn. ["~/.nvm"]
-readonly_paths = []
+# --- Yalıtım. "none" yalnızca tek kullanımlık VM/hesapta ve allow_unsandboxed=true ile kabul edilir ---
+agent_isolation = "strict"            # model süreçleri asıl depoyu ve ana dizini göremez
+agent_readonly_paths = []             # modelin ayrıca okuyabileceği yollar
+sandbox_mode = "bwrap"                # test/kurulum komutları
+allow_unsandboxed = false
+readonly_paths = []                   # ev dizini gizlidir; araçlar oradaysa salt okunur açın, örn. ["~/.nvm"]
 env_passthrough = []
+command_memory_mb = 8192
+command_file_mb = 4096
 
-# Yeni worktree'de git dışı dosyalar (node_modules, .venv) bulunmaz. Gerekirse kurulum ekleyin:
-# [[setup]]
-# id = "deps"
-# argv = ["npm", "ci"]
-# network = true
-# timeout_seconds = 900
+# --- Kurulum ---
+allow_unlocked_install = false        # true: kilit dosyasına bağlı olmayan kurulum komutuna izin ver
+allowed_registries = []               # yalnızca belge/önizleme amaçlıdır; ağ düzeyinde ZORLANMAZ
+# Git'in yok saydığı ve üretilmesine izin verilen yollar. Yazmazsanız yaygın araçların listesi kullanılır.
+# allowed_generated = ["**/node_modules", "**/dist"]
 
-# Çalıştırılabilecek TEK komutlar bunlardır. En az bir tane zorunludur.
+# Yeni worktree'de git dışı dosyalar (node_modules, .venv) bulunmaz. Gerekirse kurulum ekleyin.
+# Ağ yalnızca burada açılabilir ve kurulum kilit dosyasına bağlı olmalıdır:
+#: [[setup]]
+#: id = "deps"
+#: argv = ["yarn", "install", "--immutable"]      # veya ["npm", "ci"]
+#: network = true
+#: timeout_seconds = 900
+
+# Doğrulama komutları. En az bir tane zorunludur. always = true: her görevden sonra çalışır.
 [[verification]]
 id = "tests"
 argv = ["python3", "-m", "unittest", "discover", "-q"]
 timeout_seconds = 900
 cwd = "."
-always = true                         # her görevden sonra çalıştır
+always = true
+
+# JS/TS projesi için örnekler:
+#: [[verification]]
+#: id = "typecheck"
+#: argv = ["yarn", "tsc", "--noEmit"]
+#: always = true
+#: [[verification]]
+#: id = "lint"
+#: argv = ["yarn", "lint"]
+#: [[verification]]
+#: id = "build"
+#: argv = ["yarn", "build"]
+#: [[verification]]
+#: id = "coverage"
+#: argv = ["yarn", "jest", "--coverage"]
+
+# Claude'un geliştirirken isteyebileceği ek komutlar. Yukarıdaki doğrulamalar ve git-status, git-diff,
+# git-log, git-show zaten vardır. Claude yalnızca {parametre} değerlerini doldurur.
+# Türler: path, int, name, commit, choice:a|b ; sonuna ? eklenirse isteğe bağlıdır.
+#: [[profile]]
+#: id = "test-file"
+#: description = "Tek bir test dosyasını çalıştır"
+#: argv = ["yarn", "jest", "{file}"]
+#: params = { file = "path" }
+#: [[profile]]
+#: id = "format"
+#: description = "Biçimlendirici; yalnızca görevin kapsamındaki dosyalar korunur"
+#: argv = ["yarn", "prettier", "--write", "{file}"]
+#: params = { file = "path" }
+#: writes = ["src/**"]
+
+# Yayın kapıları. Devralma (import) akışında RELEASE_READY için dokuz kategorinin HER BİRİ gerekir:
+# functional, build, typecheck, lint, unit, integration, e2e, security, performance.
+# Ya bir doğrulama komutuna bağlayın ya da neden uygulanmadığını yazın.
+[[gate]]
+id = "unit"
+category = "unit"
+checks = ["tests"]
+
+[[gate]]
+id = "performance"
+category = "performance"
+not_applicable = "Örnek gerekçe: performans hedefi tanımlı olmayan küçük bir komut satırı aracı"
+
+# Çıktıdan ölçülen eşik (tek yakalama gruplu düzenli ifade):
+#: [[gate]]
+#: id = "coverage"
+#: category = "other"
+#: checks = ["coverage"]
+#: metric = 'All files\s*\|\s*([\d.]+)'
+#: minimum = 80.0

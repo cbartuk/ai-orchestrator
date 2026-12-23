@@ -1,8 +1,10 @@
 """Fake repository, scripted providers and simulated clock. Nothing here calls a model or network."""
 from __future__ import annotations
 
+import json
 import os
 import random
+import re
 import shutil
 import subprocess
 import tempfile
@@ -14,8 +16,9 @@ from orchestrator.adapters.base import AgentRequest, AgentResult
 from orchestrator.adapters.fake import FakeAdapter
 from orchestrator.controller import Orchestrator
 from orchestrator.errors import Interrupted
-from orchestrator.policy import Command, Config
+from orchestrator.policy import GATE_CATEGORIES, Command, Config, Gate
 from orchestrator.quota import ErrorInfo
+from orchestrator.takeover import encode
 
 T0 = datetime(2026, 12, 23, 20, 0, tzinfo=timezone.utc)
 
@@ -58,18 +61,49 @@ def plan(milestones: dict[str, list[dict]], done=("README.md",)):
     return {"summary": "s", "architecture_notes": "a", "roadmap_trace": trace,
             "milestones": [{"id": m, "title": f"ms {m}", "task_ids": [t["id"] for t in ts]}
                            for m, ts in milestones.items()],
-            "tasks": tasks, "proposed_commands": [], "open_questions": []}
+            "tasks": tasks, "proposed_commands": [], "open_questions": [], "scope_conflicts": []}
 
 
 def done(tid, **extra):
     return {"task_id": tid, "status": "DONE", "summary": "ok", "changed_paths": [], "files_to_delete": [],
+            "files_to_move": [], "command_requests": [], "permission_request": "",
             "known_issues": [], "next_action": "", **extra}
 
 
 def verdict(value="PASS", *findings):
-    return {"verdict": value, "summary": "r", "findings": [
+    return {"verdict": value, "summary": "r", "base_revision": 1, "decisions": [], "findings": [
         {"task_id": t, "severity": s, "file": "f", "description": "bad", "required_change": "fix it"}
         for t, s in findings]}
+
+
+def managed(answer, request: AgentRequest):
+    """Architect answers without plan decisions may leave out the bookkeeping fields."""
+    if isinstance(answer, dict) and request.schema in ("review", "decision", "acceptance"):
+        answer = {"decisions": [], **answer, "base_revision": answer.get("revision", revision(request))}
+        answer.pop("revision", None)
+    return answer
+
+
+def revision(request: AgentRequest) -> int:
+    return int(re.search(r"base_revision(?: must be |=)(\d+)", request.prompt)[1])
+
+
+def tagged(request: AgentRequest, tag: str):
+    return json.loads(re.search(rf"<{tag}>\n(.*?)\n</{tag}>", request.prompt, re.S)[1])
+
+
+def accept(request: AgentRequest, verdict="ACCEPT", **extra):
+    """Acceptance that judges every criterion with the evidence the controller offers."""
+    gates = [g["id"] for g in tagged(request, "gate_results") if g["status"] == "PASS"]
+    return {"verdict": verdict, "summary": "acc", "findings": [], "criteria": [
+        {"id": c, "status": "MET", "evidence": "checked", "evidence_refs": gates[:1] or ["README.md"]}
+        for c in tagged(request, "criteria")], **extra}
+
+
+def decision(did, kind, tasks=(), targets=(), **extra):
+    return {"decision_id": did, "type": kind, "rationale": "why", "evidence": "seen", "task_ids": list(targets),
+            "tasks": [{"milestone_id": "M1", "milestone_title": "ms", "requirement_ids": [], "requires": [], **t}
+                      for t in tasks], "order": [], "evidence_paths": [], **extra}
 
 
 def failure(kind, reset=None, message="err", **extra):
@@ -116,14 +150,17 @@ class Base(unittest.TestCase):
         self.decider = lambda r: {"decision": "BLOCKED", "guidance": "no"}
         self.planner = lambda r: self.plan
         self.proposer = lambda r: NEXT
-        self.codex = FakeAdapter("codex", lambda r: {
-            "plan": self.planner, "review": self.reviewer, "decision": self.decider,
-            "next_level": self.proposer}[r.op](r))
-        self.claude = FakeAdapter("claude", lambda r: self.worker(r))
+        self.auditor = lambda r: {"summary": "a", "checked_areas": [], "findings": []}
+        self.accepter = lambda r: accept(r)
+        self.manager = lambda r: {"decision": "RETRY_WITH_GUIDANCE", "guidance": ""}
+        self.codex = FakeAdapter("codex", lambda r: managed({
+            "plan": self.planner, "reconcile": self.planner, "review": self.reviewer, "decision": self.decider,
+            "manage": self.manager, "acceptance": self.accepter, "next_level": self.proposer}[r.op](r), r))
+        self.claude = FakeAdapter("claude", lambda r: (self.auditor if r.op == "audit" else self.worker)(r))
         self.orch = self.new_orchestrator()
 
     def new_orchestrator(self):
-        orch = Orchestrator(self.tmp / "state", clock=self.clock,
+        orch = Orchestrator(self.tmp / "state", clock=self.clock, env={"HOME": str(self.tmp / "home")},
                             adapter_factory=lambda c: {"codex": self.codex, "claude": self.claude})
         original = orch._runner
         orch._runner = lambda *a, **k: _seeded(original(*a, **k))
@@ -155,6 +192,50 @@ class Base(unittest.TestCase):
         state = self.store.load()
         change(state)
         self.store.save(state)
+
+
+CODEX_ID, CLAUDE_ID = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
+
+
+def gates(*checked: str, **by_category: list[str]) -> list[Gate]:
+    """Complete gate list: the given categories are checked, all others declared inapplicable."""
+    by_category = {**{c: ["check"] for c in checked}, **by_category}
+    return [Gate(c, c, by_category[c]) if c in by_category else Gate(c, c, not_applicable="fixture")
+            for c in GATE_CATEGORIES]
+
+
+class TakeoverBase(Base):
+    """An existing project with two invented conversations; ends at RELEASE_READY by default."""
+
+    def setUp(self):
+        super().setUp()
+        self.config.gate = gates("functional", "unit")
+        self.plan["roadmap_trace"].append({"item": "more", "status": "DONE", "evidence": "x",
+                                           "evidence_paths": ["README.md"], "task_ids": []})
+        self.session_files(self.repo)
+
+    def session_files(self, cwd: Path, codex=CODEX_ID, claude=CLAUDE_ID):
+        home = self.tmp / "home"
+        first = json.dumps({"type": "session_meta", "payload": {"id": codex, "cwd": str(cwd)}})
+        for path, text in ((home / ".claude/projects" / encode(cwd) / f"{claude}.jsonl", "{}"),
+                           (home / f".codex/sessions/2026/01/01/rollout-2026-01-01T00-00-00-{codex}.jsonl", first)):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text + "\n")
+
+    def take(self, codex=CODEX_ID, claude=CLAUDE_ID, documents=(), **kw):
+        status = self.orch.import_project(self.repo, self.repo / "ROADMAP.md", self.config, documents=documents,
+                                          sessions={"codex": (codex, None), "claude": (claude, None)}, **kw)
+        self.run_id = status["run_id"]
+        self.store = self.orch.store(self.run_id)
+        self.wt = Path(status["worktree"])
+        return status
+
+    def ready(self):
+        status = self.take()
+        self.orch.approve(self.run_id, status["plan_hash"], "tester", sessions_closed=True)
+
+    def resumed(self, adapter):
+        return [(r.resume_session, r.fork) for r in adapter.requests]
 
 
 def _seeded(runner):

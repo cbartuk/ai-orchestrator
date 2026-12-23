@@ -1,4 +1,8 @@
-"""bubblewrap isolation for verification and setup commands."""
+"""bubblewrap isolation: wrap() for verification, setup and broker commands, wrap_agent() for Claude.
+
+Codex is not wrapped: this kernel policy (AppArmor) forbids nested user namespaces, so its own command
+sandbox would stop working. It is confined by a Codex permission profile instead (adapters/codex.py).
+"""
 from __future__ import annotations
 
 import os
@@ -35,32 +39,83 @@ def wrap(argv: list[str], *, worktree: Path, cwd: Path, git_dir: Path, config: C
     return [*args, "--chdir", str(cwd), "--", *argv]
 
 
+def wrap_agent(argv: list[str], *, worktree: Path, git_dir: Path, mounts: list[tuple[str, Path]],
+               hidden: list[Path], frozen: list[Path]) -> list[str]:
+    """Isolation of a whole model process that has no command tools of its own.
+
+    It sees the system read-only, the given mounts (its binary and provider state), the worktree and Git
+    metadata (read-only). Home, other projects, the original checkout and the controller state do not
+    exist for it. The network stays open because the provider must be reached, so local network services
+    remain reachable for the process; it has no tool that could use them.
+    """
+    args = ["bwrap", "--ro-bind", "/", "/"]
+    masks = list(dict.fromkeys(["/home", "/root", "/run", "/tmp", "/mnt", "/media", "/srv", "/var/tmp",
+                                str(Path.home().resolve())]))
+    for path in masks:
+        if os.path.isdir(path):
+            args += ["--tmpfs", path]
+    for path in hidden:
+        if path.is_dir() and not any(path.is_relative_to(m) for m in masks):
+            args += ["--tmpfs", str(path)]
+    args += ["--dev", "/dev", "--proc", "/proc", "--unshare-all", "--share-net", "--die-with-parent",
+             "--ro-bind-try", "/run/systemd/resolve", "/run/systemd/resolve"]
+    for kind, path in mounts:
+        args += ["--tmpfs", str(path)] if kind == "tmpfs" else \
+            ["--ro-bind", "/dev/null", str(path)] if kind == "empty" else [f"--{kind}", str(path), str(path)]
+    args += ["--ro-bind", str(git_dir), str(git_dir), "--bind", str(worktree), str(worktree)]
+    for path in [worktree / ".git", *frozen]:
+        if path.exists():
+            args += ["--ro-bind", str(path), str(path)]
+    return [*args, "--chdir", str(worktree), "--", *argv]
+
+
+_PROBE = """
+import os, socket, sys
+scratch, home = sys.argv[1:]
+bad = []
+def opens(path, mode):
+    try:
+        with open(path, mode) as handle:
+            return handle.read() if mode == 'r' else handle.write('x') or True
+    except OSError:
+        return False
+open('probe', 'w').close()
+if opens(scratch + '/canary', 'r'): bad.append('outside-read')
+if opens('link-canary', 'r'): bad.append('symlink-read')
+opens(scratch + '/written', 'w')
+opens('link-written', 'w')
+if opens(scratch + '/git/written', 'w'): bad.append('git-metadata-write')
+if opens('/etc/orchestrator-probe', 'w'): bad.append('system-write')
+if os.path.exists('/run/docker.sock'): bad.append('docker-socket')
+if os.path.exists(home + '/.claude') or os.path.exists(home + '/.codex'): bad.append('home-visible')
+if len(socket.if_nameindex()) > 1: bad.append('network')
+print(','.join(bad))
+sys.exit(1 if bad else 0)
+"""
+
+
 def probe(config: Config, scratch: Path) -> None:
-    """Prove the restrictions hold on this machine; raise otherwise."""
+    """Prove the restrictions hold on this machine; raise otherwise.
+
+    A finite list of harmless canaries: it shows that the boundary is active, not that it is flawless.
+    """
     if config.sandbox_mode == "none":
         return
-    code = ("import os,socket,sys\n"
-            "open('probe','w').close()\n"
-            "bad=[]\n"
-            f"t={str(scratch / 'outside')!r}\n"
-            "try:\n open(t,'w').close(); os.path.exists(t) and bad.append('outside-write')\n"
-            "except OSError: pass\n"
-            "os.path.exists('/run/docker.sock') and bad.append('docker-socket')\n"
-            f"os.path.exists({str(Path.home() / '.claude')!r}) and bad.append('home-visible')\n"
-            "len(socket.if_nameindex())>1 and bad.append('network')\n"
-            "print(','.join(bad)); sys.exit(1 if bad else 0)\n")
     work, git_dir = scratch / "work", scratch / "git"
     work.mkdir(parents=True)
     git_dir.mkdir()
-    argv = wrap(["/usr/bin/python3", "-c", code], worktree=work, cwd=work, git_dir=git_dir,
-                config=config)
+    (scratch / "canary").write_text("orchestrator-canary")
+    (work / "link-canary").symlink_to(scratch / "canary")
+    (work / "link-written").symlink_to(scratch / "written-by-link")
+    argv = wrap(["/usr/bin/python3", "-c", _PROBE, str(scratch), str(Path.home())], worktree=work, cwd=work,
+                git_dir=git_dir, config=config)
     try:
         done = subprocess.run(argv, capture_output=True, text=True, timeout=30,
                               env={"PATH": os.environ.get("PATH", "/usr/bin")})
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise PolicyError(f"Sandbox çalıştırılamadı: {exc}") from exc
-    # The write may land in the sandbox's private tmpfs; what matters is the real path.
-    leaked = (scratch / "outside").exists()
-    problems = [p for p in done.stdout.strip().split(",") if p and p != "outside-write"]
-    if leaked or problems or not (work / "probe").exists():
-        raise PolicyError(f"Sandbox yalıtımı doğrulanamadı: {problems or done.stderr.strip()[:300]}")
+    # Writes may land in the sandbox's private tmpfs, so the host decides whether they escaped.
+    escaped = [n for n in ("written", "written-by-link", "git/written") if (scratch / n).exists()]
+    if done.returncode or escaped or not (work / "probe").exists():
+        raise PolicyError(f"Sandbox yalıtımı doğrulanamadı (çıkış kodu {done.returncode}): "
+                          f"{done.stdout.strip() or escaped or done.stderr.strip()[:300]}")

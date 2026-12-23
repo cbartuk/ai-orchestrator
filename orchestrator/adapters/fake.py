@@ -18,8 +18,13 @@ class FakeAdapter:
 
     def run(self, request: AgentRequest, should_stop: Callable[[], bool]) -> AgentResult:
         self.requests.append(request)
+        # Like the real CLIs: resuming keeps the id, and the id is announced before any work happens.
+        session = request.resume_session if request.resume_session and not request.fork \
+            else f"fake-{len(self.requests)}"
+        if request.on_session:
+            request.on_session(session, str(request.cwd))
         out = self.handler(request)
         if isinstance(out, AgentResult):
             return out
         data, error = checked(out, request.schema)
-        return AgentResult(data=data, error=error, session_id=f"fake-{len(self.requests)}")
+        return AgentResult(data=data, error=error, session_id=session)

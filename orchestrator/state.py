@@ -15,14 +15,18 @@ from typing import Any
 
 from .errors import LockError, StateError
 
-STATE_VERSION = 1
+STATE_VERSION = 2
 
-RUN_STATUSES = {"PREFLIGHT", "PLANNING", "WAIT_FOR_HUMAN_APPROVAL", "READY", "IMPLEMENTING",
+# ROADMAP_COMPLETE = every obligation is implemented, verified and reviewed. It says nothing about
+# release quality: only RELEASE_READY means that all agreed gates passed on the final HEAD.
+RUN_STATUSES = {"PREFLIGHT", "PLANNING", "RECONCILING", "WAIT_FOR_HUMAN_APPROVAL", "READY", "IMPLEMENTING",
                 "VERIFYING", "MILESTONE_REVIEW", "NEXT_LEVEL", "WAITING_FOR_QUOTA",
-                "WAITING_FOR_RETRY", "PAUSED", "BLOCKED", "HUMAN_REQUIRED", "COMPLETE"}
+                "WAITING_FOR_RETRY", "PAUSED", "BLOCKED", "HUMAN_REQUIRED", "ROADMAP_COMPLETE",
+                "FINAL_VALIDATION", "RELEASE_READY"}
+FINISHED = ("ROADMAP_COMPLETE", "RELEASE_READY")
 # IMPLEMENTED = the worker claims it; VERIFIED = our checks passed; REVIEWED = Codex passed it.
 TASK_STATUSES = {"PENDING", "IMPLEMENTING", "IMPLEMENTED", "VERIFIED", "REVIEWED",
-                 "NEEDS_REPAIR", "AWAITING_DECISION", "BLOCKED"}
+                 "NEEDS_REPAIR", "AWAITING_DECISION", "BLOCKED", "CANCELLED"}
 REVIEW_STATUSES = {"REVIEW_PENDING", "REPAIRING", "PASS", "FAILED", "HUMAN_REQUIRED"}
 
 
@@ -47,6 +51,14 @@ class TaskState:
     no_change: bool = False
     blocker: str | None = None
     archived_ref: str | None = None
+    origin: str = "plan"             # plan | decision id that created the task
+    replans: int = 0                 # how often the architect re-planned this line of work
+    verified_commit: str = ""        # HEAD and plan revision the last passing checks ran on
+    verified_revision: int = 0
+    command_rounds: int = 0          # broker round trips in the current attempt
+    pending_requests: list[dict] = field(default_factory=list)   # asked for by the worker, not yet run
+    command_results: str = ""        # answer to the worker's last command request
+    needs_permission: str = ""       # operation the envelope does not allow; only a human can add it
 
 
 @dataclass
@@ -79,6 +91,42 @@ class ProviderState:
     quota_hits: int = 0
     usage: dict[str, int] = field(default_factory=dict)
     sessions: list[str] = field(default_factory=list)
+    account: str = ""                # non-secret fingerprint, shared between runs for quota state
+    observed: bool = False           # the wait was reported by another run on the same account
+
+
+@dataclass
+class SessionState:
+    """One continuous provider conversation. active_id is never cleared by task completion."""
+    provider: str
+    active_id: str | None = None
+    origin: str = "imported"         # imported | created
+    generation: int = 1
+    original_cwd: str = ""
+    execution_cwd: str = ""
+    owned: bool = False              # the operator confirmed that no interactive CLI uses it
+    confirmed_by: str = ""
+    released_at: str | None = None
+    verified_at: str | None = None   # first successful call with this id in the execution cwd
+    rollover: dict | None = None     # operator-approved {mode, reason, by, at}, not yet carried out
+    compactions: int = 0
+    history: list[dict] = field(default_factory=list)
+
+
+@dataclass
+class FinalState:
+    """The bounded quality cycle that follows ROADMAP_COMPLETE."""
+    cycle: int = 0
+    head: str = ""                   # everything below is evidence for exactly this commit
+    revision: int = 0
+    gates: list[dict] = field(default_factory=list)
+    checks: dict[str, dict] = field(default_factory=dict)
+    audit: dict | None = None
+    acceptance: dict | None = None
+    problems: list[str] = field(default_factory=list)
+    signatures: list[str] = field(default_factory=list)
+    carried: list[dict] = field(default_factory=list)   # severe findings still open after earlier cycles
+    history: list[dict] = field(default_factory=list)
 
 
 @dataclass
@@ -115,8 +163,27 @@ class RunState:
     op_failures: dict[str, int] = field(default_factory=dict)
     plan_feedback: list[str] = field(default_factory=list)
     operator_commits: list[str] = field(default_factory=list)
-    next_level_done: bool = False
+    next_level_status: str = "NOT_STARTED"   # NOT_STARTED | DONE | FAILED
     next_level_summary: str = ""
+    # --- V3 ---
+    mock: bool = False                       # scripted adapters: nothing here proves real behaviour
+    takeover: dict | None = None             # what was imported and from where
+    sessions: dict[str, SessionState] = field(default_factory=dict)
+    plan_revision: int = 0                   # 0 = no technical plan yet
+    plan_revision_hash: str | None = None
+    decisions: dict[str, str] = field(default_factory=dict)        # accepted decision id -> content hash
+    rejected_decisions: list[dict] = field(default_factory=list)
+    op_feedback: dict[str, list[str]] = field(default_factory=dict)  # why the last answer was refused
+    questions: list[str] = field(default_factory=list)             # only the operator can answer these
+    answers: list[dict] = field(default_factory=list)
+    replan_requested: bool = False                                 # the operator answered: ask the architect
+    action_seq: int = 0
+    unapplied: dict | None = None            # finished model call whose result is journalled but not applied
+    final: FinalState = field(default_factory=FinalState)
+    release_ready_head: str | None = None
+    overage_confirmed_by: str = ""
+    isolation: str = ""                      # how the model processes of the last run were confined
+    ignored_baseline: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -124,12 +191,12 @@ class RunState:
     @classmethod
     def from_dict(cls, data: dict) -> "RunState":
         try:
-            if data.get("version") != STATE_VERSION:
-                raise StateError(f"Desteklenmeyen state sürümü: {data.get('version')!r}")
-            data = dict(data)
+            data = migrate(data)
             data["tasks"] = {k: _build(TaskState, v) for k, v in data["tasks"].items()}
             data["reviews"] = {k: _build(ReviewState, v) for k, v in data["reviews"].items()}
             data["providers"] = {k: _build(ProviderState, v) for k, v in data["providers"].items()}
+            data["sessions"] = {k: _build(SessionState, v) for k, v in data["sessions"].items()}
+            data["final"] = _build(FinalState, data["final"])
             state = _build(cls, data)
         except (KeyError, TypeError, AttributeError) as exc:
             raise StateError(f"state.json geçersiz: {exc}") from exc
@@ -142,6 +209,26 @@ class RunState:
             if review.status not in REVIEW_STATUSES:
                 raise StateError(f"Bilinmeyen inceleme durumu: {review.status!r}")
         return state
+
+
+def migrate(data: dict) -> dict:
+    """Older layouts are upgraded in memory; RunStore keeps the old file when it is first rewritten."""
+    data = dict(data)
+    if data.get("version") == 1:
+        if data.pop("next_level_done"):
+            failed = str(data.get("next_level_summary", "")).startswith("Öneri üretilemedi")
+            data["next_level_status"] = "FAILED" if failed else "DONE"
+        if data["status"] == "COMPLETE":
+            data["status"] = "ROADMAP_COMPLETE"
+        if data.get("approved_plan_hash"):
+            data["plan_revision"] = 1
+        data.update(version=2, sessions={}, final=asdict(FinalState()))
+    if data.get("version") != STATE_VERSION:
+        raise StateError(
+            f"Desteklenmeyen state sürümü: {data.get('version')!r} (bu sürüm {STATE_VERSION} yazar, 1'i yükseltir). "
+            "Dosya değiştirilmedi. Çalışmayı oluşturan orchestrator sürümünü kullanın ya da mevcut dalı "
+            "baseline vererek yeni bir çalışma başlatın.")
+    return data
 
 
 def _build(cls, data: dict):
@@ -217,15 +304,29 @@ class RunStore:
         self.next_level_file = self.dir / "NEXT_LEVEL.md"
         self.logs = self.dir / "logs"
         self.handoffs = self.dir / "handoffs"
+        self.revisions = self.dir / "plan-revisions"
+        self.results = self.dir / "results"
+        self.imports = self.dir / "imports"
+        self.quarantine = self.dir / "quarantine"
+        self.ledger_file = self.dir / "ledger.json"
 
     def create(self) -> None:
         private_dir(self.dir.parent)
         if self.dir.exists():
             raise StateError(f"Çalışma zaten var: {self.dir.name}")
-        for path in (self.dir, self.logs, self.handoffs):
+        private_dir(self.dir)
+        self.ensure_dirs()
+
+    def ensure_dirs(self) -> None:
+        for path in (self.logs, self.handoffs, self.revisions, self.results, self.imports, self.quarantine):
             private_dir(path)
 
     def save(self, state: RunState) -> None:
+        old = self.dir / "state.v1.json"
+        if self.state_file.exists() and not old.exists():
+            text = self.state_file.read_text(encoding="utf-8")
+            if '"version": 1,' in text:
+                atomic_write(old, text)
         state.updated_at = iso(utcnow())
         atomic_write(self.state_file, json.dumps(state.to_dict(), indent=2, ensure_ascii=False))
 
@@ -270,8 +371,9 @@ class RunStore:
 class RunLock:
     """flock-based: the kernel releases it if the controller dies."""
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, busy: str = "Bu çalışma başka bir süreç tarafından yürütülüyor."):
         self.path = path
+        self.busy = busy
         self._fd: int | None = None
 
     def __enter__(self) -> "RunLock":
@@ -284,7 +386,7 @@ class RunLock:
             except OSError:
                 time.sleep(0.05)
         os.close(fd)
-        raise LockError("Bu çalışma başka bir süreç tarafından yürütülüyor.")
+        raise LockError(self.busy)
 
     def __exit__(self, *exc: object) -> None:
         if self._fd is not None:

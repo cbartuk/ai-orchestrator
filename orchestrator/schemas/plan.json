@@ -8,7 +8,8 @@
     "milestones",
     "tasks",
     "proposed_commands",
-    "open_questions"
+    "open_questions",
+    "scope_conflicts"
   ],
   "properties": {
     "summary": {
@@ -166,6 +167,12 @@
       }
     },
     "open_questions": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "scope_conflicts": {
       "type": "array",
       "items": {
         "type": "string"

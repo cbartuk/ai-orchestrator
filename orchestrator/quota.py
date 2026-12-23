@@ -35,7 +35,7 @@ _QUOTA = {
               r"|(?:5-hour|weekly|session|opus|sonnet) limit reached",
 }
 _REST = [
-    (AUTH, r"not logged in|please run /login|codex login|\b401\b|unauthorized|invalid api key"
+    (AUTH, r"this session was started with|not logged in|please run /login|codex login|\b401\b|unauthorized|invalid api key"
            r"|oauth token|login expired|refresh token|authentication[_ ](error|failed)|invalid authentication"),
     (PERMISSION, r"\b403\b|permission[_ ]error|forbidden|access denied"),
     (CONFIG, r"unknown option|unexpected argument|invalid value|invalid[_ ]json[_ ]schema"
@@ -163,11 +163,19 @@ def schedule_wait(provider: ProviderState, error: ErrorInfo, op: str, now: datet
         delay = min(cap, first * 2 ** min(provider.consecutive - 1, 20))
         delay = min(cap, delay * rng.uniform(1.0, 1.2))
     retry = now + timedelta(seconds=delay)
-    provider.waiting = True
+    provider.waiting, provider.observed = True, False
     provider.kind, provider.pending_op, provider.message = error.kind, op, error.message
     provider.reset_at = iso(error.reset_at) if error.reset_at else None
     provider.next_retry_at = iso(retry)
     return retry
+
+
+def adopt_wait(provider: ProviderState, shared: dict) -> None:
+    """Another run on the same account already met this limit: wait with it instead of asking again."""
+    provider.waiting, provider.observed = True, True
+    provider.kind, provider.message = shared["kind"], shared["message"]
+    provider.reset_at, provider.next_retry_at = shared["reset_at"], shared["next_retry_at"]
+    provider.consecutive = shared["consecutive"]
 
 
 def available(provider: ProviderState, now: datetime) -> bool:
@@ -178,4 +186,4 @@ def clear_wait(provider: ProviderState) -> None:
     provider.waiting = False
     provider.kind = provider.pending_op = provider.reset_at = provider.next_retry_at = None
     provider.message = ""
-    provider.consecutive = 0
+    provider.consecutive, provider.observed = 0, False

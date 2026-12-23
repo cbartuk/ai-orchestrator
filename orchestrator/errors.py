@@ -1,5 +1,9 @@
 class OrchestratorError(Exception):
-    """Base class; the message is safe to show to the operator."""
+    """Base class; the message is safe to show to the operator. action = how to resolve it."""
+
+    def __init__(self, message: str = "", action: str = ""):
+        super().__init__(message)
+        self.action = action
 
 
 class ConfigError(OrchestratorError):

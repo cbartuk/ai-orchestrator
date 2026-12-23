@@ -8,7 +8,10 @@
     "changed_paths",
     "files_to_delete",
     "known_issues",
-    "next_action"
+    "next_action",
+    "files_to_move",
+    "command_requests",
+    "permission_request"
   ],
   "properties": {
     "task_id": {
@@ -19,7 +22,9 @@
       "type": "string",
       "enum": [
         "DONE",
-        "BLOCKED"
+        "BLOCKED",
+        "RUN_COMMANDS",
+        "NEEDS_PERMISSION"
       ]
     },
     "summary": {
@@ -44,6 +49,64 @@
       }
     },
     "next_action": {
+      "type": "string"
+    },
+    "files_to_move": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "source",
+          "target"
+        ],
+        "properties": {
+          "source": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "command_requests": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "profile",
+          "params"
+        ],
+        "properties": {
+          "profile": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
+          },
+          "params": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "name",
+                "value"
+              ],
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "value": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "permission_request": {
       "type": "string"
     }
   }

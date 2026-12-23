@@ -1,12 +1,40 @@
 """Semantic validation of the architect's plan and the hash-bound approval bundle."""
 from __future__ import annotations
 
+import copy
+import re
+
 from .gitops import Git
-from .policy import Config, is_safe_relative
+from .policy import GATE_CATEGORIES, HUMAN_ONLY, Config, is_safe_relative, path_violation, within_envelope
 from .state import RunState, canonical_hash
 
+QUALITY_ROW = "Q"
 
-def plan_problems(plan: dict, config: Config, git: Git, baseline: str) -> list[str]:
+
+def normalise(plan: dict) -> dict:
+    """Controller-owned additions: stable obligation ids and the record of dynamic changes."""
+    plan = copy.deepcopy(plan)
+    for number, row in enumerate(plan["roadmap_trace"], 1):
+        row.setdefault("id", f"R{number}")
+    plan.setdefault("cancelled", [])
+    plan.setdefault("priority", [])
+    return plan
+
+
+def _words(text: str) -> str:
+    return " ".join(re.findall(r"\w+", text.casefold()))
+
+
+def untraced_lines(roadmap: str, plan: dict) -> list[str]:
+    """Roadmap entries that no obligation quotes. Text comparison only finds omissions; whether an
+    obligation is understood correctly stays a review question."""
+    boxes = re.findall(r"^\s*(?:[-*+]|\d+[.)])\s+\[[ xX~-]\]\s+(.+)$", roadmap, re.M)
+    lines = boxes or re.findall(r"^(?:[-*+]|\d+[.)])\s+(.+)$", roadmap, re.M)
+    items = [_words(r["item"]) for r in plan["roadmap_trace"]]
+    return [line.strip() for line in lines if (w := _words(line)) and not any(w in i or i and i in w for i in items)]
+
+
+def plan_problems(plan: dict, config: Config, git: Git, baseline: str, check_evidence: bool = True) -> list[str]:
     """Everything the JSON schema cannot express. Empty list = acceptable."""
     out: list[str] = []
     tasks = {t["id"]: t for t in plan["tasks"]}
@@ -36,6 +64,11 @@ def plan_problems(plan: dict, config: Config, git: Git, baseline: str) -> list[s
             out.append(f"task {tid} has no allowed_paths")
         out += [f"task {tid} has unsafe path {p!r}" for p in task["allowed_paths"]
                 if not is_safe_relative(p)]
+        out += [f"task {tid}: path {p!r} is not inside the approved area {config.allowed_paths}"
+                for p in task["allowed_paths"] if is_safe_relative(p) and not within_envelope(p, config.allowed_paths)]
+        out += [f"task {tid}: path {p!r} is protected ({reason})" for p in task["allowed_paths"]
+                if is_safe_relative(p) and not any(c in p for c in "*?")
+                and (reason := path_violation(p, ["**"], config)) and "zarf" not in reason]
         if not task["acceptance_criteria"]:
             out.append(f"task {tid} has no acceptance_criteria")
         if not task["verification_ids"]:
@@ -64,7 +97,7 @@ def plan_problems(plan: dict, config: Config, git: Git, baseline: str) -> list[s
             if not row["evidence_paths"]:
                 out.append(f"roadmap item {name!r} is DONE without evidence_paths")
             out += [f"roadmap item {name!r}: evidence path {p!r} does not exist in the baseline"
-                    for p in row["evidence_paths"]
+                    for p in row["evidence_paths"] if check_evidence
                     if not is_safe_relative(p) or not git.exists(baseline, p)]
         elif row["status"] in ("PARTIAL", "NOT_STARTED") and not row["task_ids"]:
             out.append(f"roadmap item {name!r} is {row['status']} but has no task")
@@ -88,14 +121,73 @@ def make_bundle(state: RunState, plan: dict, config: Config) -> dict:
     return {"run_id": state.run_id, "repo": state.repo, "worktree": state.worktree,
             "branch": state.branch, "baseline_commit": state.baseline_commit,
             "roadmap_sha256": state.roadmap_sha256, "goal": state.goal,
-            "config": config.to_dict(), "plan": plan}
+            "config": config.to_dict(), "plan": plan,
+            **({"takeover": state.takeover} if state.takeover else {})}
 
 
 def bundle_hash(bundle: dict) -> str:
     return canonical_hash(bundle)
 
 
+def envelope_lines(bundle: dict) -> list[str]:
+    """What the operator authorises. The technical plan may change inside it, the envelope may not."""
+    config = Config.from_dict(bundle["config"])
+    lines = ["YETKİ ZARFI (onaydan sonra değişmez; Codex teknik planı yalnızca bunun içinde değiştirebilir)",
+             f"  Yol haritası SHA-256: {bundle['roadmap_sha256']}",
+             f"  Ürün hedefi: {bundle['goal'].strip()[:500] or '(verilmedi: yalnızca yol haritası)'}"]
+    lines += [f"  Kabul ölçütü P{n}: {c}" for n, c in enumerate(config.product_acceptance, 1)]
+    lines += [f"  Kapsam dışı: {c}" for c in config.out_of_scope]
+    lines += [f"  Değiştirilebilir yollar: {', '.join(config.allowed_paths)}",
+              f"  Ek korunan yollar: {', '.join(config.protected_paths) or '-'} (ayrıca .git, AGENTS.md, CLAUDE.md, "
+              "CI ve gizli dosyalar her zaman korunur)",
+              f"  Özerk risk sınırı: {config.autonomous_risk} | dinamik planlama: "
+              f"{'açık' if config.dynamic_planning else 'kapalı'}",
+              f"  Bağımlılık değişikliği: {'izinli' if config.allow_dependency_changes else 'yasak'} | ağ: yalnızca "
+              "[[setup]] network=true komutları | kayıt defterleri: "
+              f"{', '.join(config.allowed_registries) or 'paket yöneticisi varsayılanı'}",
+              f"  Model süreçleri: agent_isolation={config.agent_isolation} | test sandbox'ı: {config.sandbox_mode}",
+              "  Yalnızca insanın yapabileceği işler: " + "; ".join(HUMAN_ONLY.values())]
+    for command in config.profile:
+        lines.append(f"  Komut profili {command.id}: {command.argv} parametreler={command.params}")
+    if config.gate:
+        lines.append("  Yayın kapıları:")
+        for gate in config.gate:
+            what = f"UYGULANMAZ: {gate.not_applicable}" if gate.not_applicable else \
+                f"{gate.checks} → çıkış kodu {gate.expected_exit_code}" + (
+                    f", {gate.metric!r} [{gate.minimum if gate.minimum is not None else '-∞'}, "
+                    f"{gate.maximum if gate.maximum is not None else '∞'}]" if gate.metric else "")
+            lines.append(f"    {gate.id} ({gate.category}, {'zorunlu' if gate.required else 'isteğe bağlı'}): {what}")
+    missing = config.missing_gates()
+    if missing and len(missing) < len(GATE_CATEGORIES):
+        lines.append(f"  TANIMSIZ kapı kategorileri (yayına hazır sayılmayı engeller): {', '.join(missing)}")
+    elif missing:
+        lines.append("  Yayın kapısı tanımlı değil: çalışma en fazla ROADMAP_COMPLETE olur, RELEASE_READY olamaz.")
+    return lines
+
+
+def takeover_preview(bundle: dict) -> str:
+    t = bundle["takeover"]
+    lines = [f"DEVRALMA ÖNİZLEMESİ — {bundle['run_id']}", f"Asıl depo (dokunulmaz): {bundle['repo']}",
+             f"Çalışma worktree'si: {bundle['worktree']}  (dal: {bundle['branch']})",
+             f"Baseline: {bundle['baseline_commit']}", "", "Oturumlar:"]
+    for name, s in t["sessions"].items():
+        lines.append(f"  {name}: " + (f"{s['id']} (devralınacak; önceki dizin {s['original_cwd']})" if s["id"]
+                                      else "YENİ oturum açılacak (açıkça istendi; önceki konuşma bağlamı yok)"))
+    lines += ["", "Kaynaklar (içerikleri çalışma dizinine kopyalandı, özgün dosyalar değişmez):",
+              f"  yol haritası: {t['roadmap']}"]
+    lines += [f"  {d['kind']}: {d['path']} (sha256 {d['sha256'][:12]})" for d in t["documents"]]
+    lines += ["", "Belgelerde açık görünen kararlar (metin taraması, kesin değildir):"]
+    lines += [f"  - {q}" for q in t["unresolved"]] or ["  bulunamadı"]
+    lines += ["", *envelope_lines(bundle), "",
+              "Onaydan sonra Codex, mevcut oturumunda yol haritasını kodla uzlaştırıp ilk teknik planı çıkarır. "
+              "Zarf içindeki sonraki plan değişiklikleri yeniden onay istemez; ürün kapsamını değiştiren her "
+              "çelişki size sorulur."]
+    return "\n".join(lines)
+
+
 def preview(bundle: dict, baseline_checks: list[dict]) -> str:
+    if bundle.get("takeover"):
+        return takeover_preview(bundle)
     plan, config = bundle["plan"], bundle["config"]
     mark = {"DONE": "✔ tamam", "PARTIAL": "◐ kısmi", "NOT_STARTED": "○ başlanmadı", "BLOCKED": "✖ engelli"}
     lines = [f"PLAN ÖNİZLEME — {bundle['run_id']}", f"Depo: {bundle['repo']}",
@@ -123,9 +215,10 @@ def preview(bundle: dict, baseline_checks: list[dict]) -> str:
         lines += ["", "Baseline kontrolleri:"]
         lines += [f"  {c['id']}: çıkış kodu {c['returncode']}" for c in baseline_checks]
     for title, key in (("Codex'in önerdiği (ÇALIŞTIRILMAYACAK) komutlar", "proposed_commands"),
-                       ("Açık sorular", "open_questions")):
-        if plan[key]:
+                       ("Açık sorular", "open_questions"), ("Kapsam çelişkileri", "scope_conflicts")):
+        if plan.get(key):
             lines += ["", f"{title}:"] + [f"  - {item}" for item in plan[key]]
     lines += ["", f"Sandbox: {config['sandbox_mode']} | bağımlılık değişikliği: "
-              f"{'izinli' if config['allow_dependency_changes'] else 'yasak'} | push/deploy: yasak"]
+              f"{'izinli' if config['allow_dependency_changes'] else 'yasak'} | push/deploy: yasak",
+              "", *envelope_lines(bundle)]
     return "\n".join(lines)

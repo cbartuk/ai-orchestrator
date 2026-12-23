@@ -86,10 +86,19 @@ class Git:
         self.run("read-tree", "HEAD")
         self.run("update-index", "-q", "--refresh", check=False)
 
-    def revert_paths(self, paths: list[str]) -> None:
+    def revert_paths(self, paths: list[str], source: str = "HEAD") -> None:
+        """Give these paths the content they have in source (a commit or tree); absent there = removed."""
         self._with_index(lambda index: self.run(
-            "restore", "--source=HEAD", "--staged", "--worktree", "--pathspec-from-file=-",
+            "restore", f"--source={source}", "--staged", "--worktree", "--pathspec-from-file=-",
             "--pathspec-file-nul", index=index, stdin="\0".join(paths)))
+
+    def ignored(self) -> list[str]:
+        """Ignored files and directories in the worktree; whole ignored directories are one entry."""
+        raw = self.run("status", "--porcelain", "-z", "--ignored=traditional", "--untracked-files=normal")
+        return [entry[3:].rstrip("/") for entry in raw.split("\0") if entry.startswith("!! ")]
+
+    def changed_paths(self, old: str, new: str) -> list[str]:
+        return [path for _, _, path in self.changes(self.tree_of(old), self.tree_of(new))]
 
     def changes(self, old: str, new: str) -> list[tuple[str, str, str]]:
         """[(status, new_mode, path)] with renames reported as delete + add."""

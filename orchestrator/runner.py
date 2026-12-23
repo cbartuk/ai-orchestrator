@@ -1,6 +1,8 @@
 """The deterministic state machine. Uses no model tokens itself."""
 from __future__ import annotations
 
+import json
+import os
 import random
 import threading
 import time
@@ -9,23 +11,26 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable
 
-from . import prompts, quota
-from .adapters.base import Adapter, AgentRequest, AgentResult
-from .errors import (ApprovalError, Interrupted, NeedsHuman, OrchestratorError,
+from . import broker, decisions, gates, ignored, ledger, prompts, quota
+from .adapters.base import Adapter, AgentRequest, AgentResult, Isolation
+from .errors import (ApprovalError, Interrupted, LockError, NeedsHuman, OrchestratorError,
                      PolicyError, StateError)
 from .gitops import Git
-from .plan import bundle_hash, make_bundle, plan_problems
-from .policy import Command, Config, command_env, path_violation
-from .process import redact, run_process
+from .plan import bundle_hash, make_bundle, normalise, plan_problems, untraced_lines
+from .policy import RISKS, Command, Config, command_env, command_limits, matches, path_violation
+from .process import is_running, redact, run_process
 from .reporting import write_report
 from .sandbox import wrap
-from .state import (ProviderState, ReviewState, RunState, RunStore, TaskState, atomic_write, iso,
-                    parse_iso, utcnow)
+from .shared import PROBE_BUSY_SECONDS, Shared
+from .state import (FinalState, ProviderState, ReviewState, RunState, RunStore, SessionState,
+                    TaskState, atomic_write, canonical_hash, iso, parse_iso, utcnow)
 
 DONE_STATES = ("VERIFIED", "REVIEWED")
+OPERATOR = "OPERATOR"
 WAIT_KINDS = (quota.QUOTA, quota.TRANSIENT)
 RETRYABLE = (quota.PROTOCOL, quota.TIMEOUT, quota.TURN_LIMIT)
 MAX_CONTINUATIONS = 20
+MAX_REQUESTS = 10
 EXCERPT = 4000
 
 
@@ -46,7 +51,8 @@ class Runner:
                  adapters: dict[str, Adapter], *, clock: Clock | None = None,
                  rng: random.Random | None = None, stop_event: threading.Event | None = None,
                  say: Callable[[str], None] = lambda text: None,
-                 max_tasks: int | None = None, max_minutes: float | None = None):
+                 max_tasks: int | None = None, max_minutes: float | None = None,
+                 shared: Shared | None = None):
         self.store, self.state, self.config, self.adapters = store, state, config, adapters
         self.clock = clock or Clock()
         self.rng = rng or random.Random()
@@ -57,7 +63,11 @@ class Runner:
         self.plan: dict = {}
         self.specs: dict[str, dict] = {}
         self.milestone_of: dict[str, str] = {}
+        self.shared = shared
         self._finished_tasks = 0
+        self._halt = ""                      # reason to stop once the current result is applied
+        self._journal: Path | None = None    # result file to drop once its effects are saved
+        self._passed: dict[tuple[str, str], dict] = {}   # (tree, check id) -> passing result
         for name in ("codex", "claude"):
             state.providers.setdefault(name, ProviderState(name))
 
@@ -72,6 +82,9 @@ class Runner:
 
     def _save(self) -> None:
         self.store.save(self.state)
+        if self._journal and self.state.unapplied is None:
+            self._journal.unlink(missing_ok=True)
+            self._journal = None
 
     def _log(self, event: str, text: str, /, **data) -> None:
         self.store.event(event, **data)
@@ -103,8 +116,8 @@ class Runner:
             st.next_action = f"Devam: python -m orchestrator resume --run {st.run_id}"
         except OrchestratorError as exc:
             st.status, st.stop_reason = "HUMAN_REQUIRED", redact(str(exc))
-            st.next_action = ("Nedeni giderin, ardından: python -m orchestrator resume "
-                              f"--run {st.run_id}")
+            st.next_action = exc.action.format(run=st.run_id) if exc.action else (
+                f"Nedeni giderin, ardından: python -m orchestrator resume --run {st.run_id}")
         except BaseException as exc:
             st.status, st.stop_reason = "HUMAN_REQUIRED", f"İç hata: {type(exc).__name__}: {exc}"
             self.store.event("internal_error", traceback=redact(traceback.format_exc()))
@@ -114,6 +127,8 @@ class Runner:
             self._save()
             self._log("stopped", f"Durum: {st.status}. {st.stop_reason}", status=st.status,
                       reason=st.stop_reason)
+            if self.plan:
+                ledger.write(self.store, st, self.plan, self.config)
             write_report(self.store, st, self.plan)
         return st
 
@@ -130,35 +145,91 @@ class Runner:
         if not st.prepared:
             self._prepare()
         roadmap = self.store.roadmap_file.read_text(encoding="utf-8")
+        plan = self._request_plan("plan", "PLANNING", lambda: prompts.plan(st, roadmap, self.config))
+        bundle = make_bundle(st, plan, self.config)
+        atomic_write(self.store.plan_file, _dump(bundle), 0o400)
+        self.plan = normalise(plan)
+        st.plan_hash = bundle_hash(bundle)
+        self._status("WAIT_FOR_HUMAN_APPROVAL")
+        st.stop_reason = "Plan hazır, insan onayı bekleniyor"
+        st.next_action = f"İncele ve onayla: python -m orchestrator approve --run {st.run_id}"
+        self._check_halt()
+
+    def _request_plan(self, op: str, status: str, prompt: Callable[[], str],
+                      extra: Callable[[dict], list[str]] = lambda plan: []) -> dict:
+        """Ask the architect for a complete plan until it is valid; one correction, then a human."""
+        st = self.state
         while True:
             self._check_stop()
-            if not quota.available(st.providers["codex"], self.clock.now()):
+            self._status(status)
+            if not self._available("codex"):
                 self._wait(["codex"])
                 continue
-            self._status("PLANNING")
-            result = self._call("codex", "plan", prompts.plan(st, roadmap, self.config), "plan",
-                                self.config.plan_timeout_seconds)
+            result = self._call("codex", op, prompt(), "plan", self.config.plan_timeout_seconds)
             if result.error and result.error.kind in WAIT_KINDS:
                 continue
             if result.error:
                 problems = [result.error.message]
             else:
-                problems = plan_problems(result.data, self.config, self.git, st.baseline_commit)
+                problems = plan_problems(result.data, self.config, self.git, st.baseline_commit) + extra(result.data)
             if not problems:
-                break
+                st.plan_feedback = []
+                return result.data
             st.plan_feedback = problems[:40]
             self._log("plan_rejected", "Plan doğrulamadan geçmedi", problems=problems)
-            if self._op_failed("plan") >= 2:
-                st.op_failures.pop("plan")
+            if self._op_failed(op) >= 2:
+                st.op_failures.pop(op)
                 raise NeedsHuman("Codex geçerli bir plan üretemedi: " + "; ".join(problems[:5]))
-        bundle = make_bundle(st, result.data, self.config)
-        atomic_write(self.store.plan_file, _dump(bundle), 0o400)
-        self.plan = result.data
-        st.plan_hash = bundle_hash(bundle)
-        st.plan_feedback = []
-        self._status("WAIT_FOR_HUMAN_APPROVAL")
-        st.stop_reason = "Plan hazır, insan onayı bekleniyor"
-        st.next_action = f"İncele ve onayla: python -m orchestrator approve --run {st.run_id}"
+
+    def _takeover_plan(self) -> None:
+        """First technical plan of a takeover. The envelope is already approved, the plan is Codex's job."""
+        st = self.state
+        if not st.prepared:
+            self._prepare()
+        roadmap = self.store.roadmap_file.read_text(encoding="utf-8")
+        documents = [(d["kind"], d["path"], (self.store.imports / d["copy"]).read_text(encoding="utf-8"))
+                     for d in st.takeover["documents"]]
+
+        def untraced(plan: dict) -> list[str]:
+            missing = untraced_lines(roadmap, plan) if self.config.roadmap_trace_strict else []
+            return [f"roadmap entry is not quoted by any roadmap_trace row: {line!r}" for line in missing[:20]]
+        plan = self._request_plan("reconcile", "RECONCILING", lambda: prompts.reconcile(
+            st, roadmap, documents, self.config), untraced)
+        limit = RISKS.index(self.config.autonomous_risk)
+        questions = [f"Kapsam çelişkisi: {c}" for c in plan["scope_conflicts"]] + [
+            f"Görev {t['id']} {t['title']!r} risk={t['risk']}, özerk sınır {self.config.autonomous_risk}"
+            for t in plan["tasks"] if RISKS.index(t["risk"]) > limit]
+        if questions:
+            st.questions = questions
+            raise NeedsHuman("Ürün kapsamını etkileyen, yalnızca sizin çözebileceğiniz konular var: "
+                             + " | ".join(questions), 'Yanıtlayın: python -m orchestrator answer --run {run} --text "..."')
+        self._new_revision(normalise(plan), [])
+        st.tasks = {tid: TaskState(tid) for tid in self.specs}
+        self._save()
+        self._log("takeover_plan", f"Mevcut plan uzlaştırıldı: {len(st.tasks)} açık görev", tasks=list(st.tasks))
+
+    def _new_revision(self, plan: dict, accepted: list[dict]) -> None:
+        """Write the immutable revision first; it takes effect with the next state save."""
+        st = self.state
+        number = st.plan_revision + 1
+        record = {"revision": number, "parent": st.plan_revision, "parent_hash": st.plan_revision_hash,
+                  "envelope_hash": st.approved_plan_hash, "decisions": accepted, "plan": plan}
+        self.store.ensure_dirs()
+        atomic_write(self.store.revisions / f"{number:04d}.json", _dump(record), 0o400)
+        st.plan_revision, st.plan_revision_hash = number, canonical_hash(record)
+        for decision in accepted:
+            st.decisions[decision["decision_id"]] = canonical_hash(decision)
+        self._use_plan(plan)
+
+    def _use_plan(self, plan: dict) -> None:
+        self.plan = plan
+        self.specs = {t["id"]: t for t in plan["tasks"]}
+        self.milestone_of = {t: m["id"] for m in plan["milestones"] for t in m["task_ids"]}
+
+    def _check_halt(self) -> None:
+        if self._halt:
+            reason, self._halt = self._halt, ""
+            raise NeedsHuman(reason)
 
     def _prepare(self) -> None:
         st = self.state
@@ -178,6 +249,8 @@ class Runner:
             st.baseline_checks.append(self._execute(command, "baseline"))
         if self.git.snapshot() != clean:
             self.git.restore(clean)
+        # Whatever the operator's own commands left in ignored files is the reference from now on.
+        st.ignored_baseline = ignored.baseline(self.git, self.config, self.store.quarantine)
         st.prepared = True
         self._save()
 
@@ -193,20 +266,29 @@ class Runner:
                 (st.worktree, st.repo, st.branch, st.baseline_commit):
             raise StateError("Durum dosyası onaylanan planla uyuşmuyor.")
         self.config = Config.from_dict(bundle["config"])
-        self.plan = bundle["plan"]
-        self.specs = {t["id"]: t for t in self.plan["tasks"]}
-        self.milestone_of = {t: m["id"] for m in self.plan["milestones"] for t in m["task_ids"]}
+        if st.plan_revision == 0 and bundle["plan"]:
+            st.plan_revision = 1  # the plan the human saw is the first revision
+        if st.plan_revision == 0:
+            return
+        if st.plan_revision_hash is None:
+            self._use_plan(normalise(bundle["plan"]))
+            return
+        record = self.store.read_json(self.store.revisions / f"{st.plan_revision:04d}.json")
+        if canonical_hash(record) != st.plan_revision_hash or record["envelope_hash"] != st.approved_plan_hash:
+            raise ApprovalError("Teknik plan revizyonu denetleyici dışında değişmiş; çalışma durduruldu.")
+        self._use_plan(record["plan"])
 
     def _run_body(self) -> None:
         st = self.state
         self.load_approved_plan()
-        if st.status == "COMPLETE":
-            return
-        if set(st.tasks) != set(self.specs):
-            if st.tasks:
-                raise StateError("Görev listesi onaylanan planla uyuşmuyor.")
-            st.tasks = {tid: TaskState(tid) for tid in self.specs}
         self._reconcile()
+        if st.plan_revision == 0:
+            self._takeover_plan()
+            self._check_halt()
+        elif not st.tasks:
+            st.tasks = {tid: TaskState(tid) for tid in self.specs}
+        if {t.id for t in st.tasks.values() if t.status != "CANCELLED"} != set(self.specs):
+            raise StateError("Görev listesi onaylanan planla uyuşmuyor.")
         st.started_at = st.started_at or iso(self.clock.now())
         started = self.clock.now()
         while True:
@@ -222,13 +304,14 @@ class Runner:
             if not steps:
                 self._finish()
                 return
-            ready = [action for provider, action in steps
-                     if provider is None or quota.available(st.providers[provider], self.clock.now())]
+            ready = [action for provider, action in steps if provider is None or self._available(provider)]
             if ready:
+                st.finished_at = None
                 ready[0]()
             else:
                 self._wait([provider for provider, _ in steps])
             self._save()
+            self._check_halt()
 
     def _reconcile(self) -> None:
         """Compare persisted state with Git before touching anything."""
@@ -237,6 +320,11 @@ class Runner:
             raise StateError(f"Worktree bulunamadı: {st.worktree}")
         if self.git.branch() != st.branch:
             raise StateError(f"Worktree beklenen dalda değil: {st.branch}")
+        if flight and is_running(flight.get("proc")):
+            raise StateError(
+                f"Önceki denetleyicinin başlattığı süreç hâlâ çalışıyor (pid {flight['proc']['pid']}). Aynı oturum "
+                "iki kez sürdürülmez.", "Bitmesini bekleyin ya da yalnızca o süreci sonlandırın: python -m "
+                "orchestrator resume --run {run} --terminate-orphan")
         head = self.git.head()
         if flight and flight["op"] == "checkpoint" and head == flight["commit"] != st.head:
             # Crashed between moving the branch and saving the state: the commit is ours. Its index
@@ -244,17 +332,26 @@ class Runner:
             self.git.run("read-tree", head)
             self._checkpointed(flight["task_id"], head, flight["paths"])
         elif head != st.head:
+            self._drop_readiness()
             raise StateError(f"Worktree HEAD ({head[:12]}) kayıtlı durumla ({st.head[:12]}) uyuşmuyor. "
                              "Bilinçli elle commit için: resume --accept-head")
-        elif flight and flight["op"] == "verify" and st.partial:
-            self.git.restore(st.partial["tree"])  # drop files generated by the killed check
+        elif flight and flight["op"] in ("verify", "command", "gate"):
+            # Drop files generated by the killed command.
+            self.git.restore(st.partial["tree"] if st.partial else self.git.tree_of(st.head))
         elif flight and flight["op"] == "implement":
+            if "ignored" in flight:
+                self._quarantine(flight)
             self._capture_partial(flight["task_id"])
             self._log("interrupted_work", "Yarıda kalan çalışma bulundu; görev kaldığı yerden sürecek",
                       task=flight["task_id"], partial=bool(st.partial))
         elif flight and flight["op"] in ("setup", "baseline"):
             self.git.restore(self.git.tree_of(st.head))
+        if flight and flight.get("provider"):
+            self._recover_result(flight)
         st.inflight = None
+        for path in self.store.results.glob("*.json"):
+            if not st.unapplied or path.stem != st.unapplied["action"]:
+                path.unlink()  # its effects were saved just before a crash
         tree, clean = self.git.snapshot(), self.git.tree_of(st.head)
         if tree == clean:
             if st.partial:
@@ -263,9 +360,83 @@ class Runner:
                     task.status = "IMPLEMENTING"
             st.partial = None
         elif not st.partial or st.partial["tree"] != tree:
+            self._drop_readiness()
             raise StateError("Worktree içinde beklenmeyen, commit edilmemiş değişiklikler var. "
                              f"İnceleyin: git -C {st.worktree} status")
         self._save()
+
+    def accept_head(self) -> None:
+        """The operator committed on the branch: adopt it, and trust nothing that depended on the old state."""
+        st, old, head = self.state, self.state.head, self.git.head()
+        if st.inflight and is_running(st.inflight.get("proc")):
+            raise StateError("Önceki denetleyicinin başlattığı süreç hâlâ çalışıyor; önce --terminate-orphan.")
+        if self.git.is_dirty() or not self.git.is_ancestor(old, head):
+            raise StateError("--accept-head için worktree temiz ve HEAD kayıtlı commit'in devamı olmalı.")
+        if head == old:
+            return
+        self.load_approved_plan()
+        commits, paths = self.git.rev_list(old, head), set(self.git.changed_paths(old, head))
+        st.operator_commits += commits
+        st.head, st.partial, st.inflight, st.unapplied = head, None, None, None
+        for task in st.tasks.values():
+            task.pending_requests = []
+            if task.status == "IMPLEMENTED":
+                task.status = "IMPLEMENTING"
+        touched = {t.id for t in st.tasks.values() if t.status in DONE_STATES and set(t.changed_paths) & paths}
+        self._reopen(touched | (decisions.dependents(self.plan, touched) if self.plan else set()))
+        for task in st.tasks.values():
+            if task.status in DONE_STATES:
+                task.status = "IMPLEMENTED"  # checks run again on the new content; its review stays valid
+        rid = f"operator:{head[:12]}"
+        st.reviews[rid] = ReviewState(rid, f"Operatör commitleri ({len(commits)})", [], base=old, head=head,
+                                      commits=commits)
+        self._drop_readiness()
+        self._save()
+        self._log("operator_head", f"Elle atılan {len(commits)} commit kabul edildi; etkilenen testler ve incelemeler "
+                  "yenilenecek", old=old, new=head, reopened=sorted(touched))
+
+    def _drop_readiness(self) -> None:
+        """Readiness belongs to one exact commit; any other content must be validated again."""
+        st = self.state
+        st.release_ready_head = None
+        st.final = FinalState(carried=st.final.carried, history=st.final.history)
+
+    def _recover_result(self, flight: dict) -> None:
+        """Use the answer of a call that finished just before the controller died; do not pay for it twice."""
+        if (self.store.results / f"{flight['action']}.json").exists():
+            self.state.unapplied = {k: flight[f] for k, f in (("action", "action"), ("op", "name"), ("schema", "schema"))}
+            return
+        recover = getattr(self.adapters.get(flight["provider"]), "recover", None)
+        if not recover or not flight.get("log"):
+            return
+        result = recover(AgentRequest(flight["name"], "", Path(self.state.worktree), flight["schema"], 0,
+                                      self.store.logs / flight["log"]))
+        if result and (not flight.get("session_id") or result.session_id == flight["session_id"]):
+            self._write_journal(flight, result)
+            self._log("result_recovered", f"{flight['name']}: çökmeden önce tamamlanan yanıt kurtarıldı",
+                      op=flight["name"])
+
+    def _write_journal(self, flight: dict, result: AgentResult) -> None:
+        self.store.ensure_dirs()
+        self._journal = self.store.results / f"{flight['action']}.json"
+        atomic_write(self._journal, _dump({
+            "op": flight["name"], "task_id": flight["task_id"], "data": result.data,
+            "session_id": result.session_id, "denials": result.denials, "hidden_files": result.hidden_files}))
+        self.state.unapplied = {"action": flight["action"], "op": flight["name"], "schema": flight["schema"]}
+
+    def _replay(self, op: str) -> AgentResult | None:
+        st, entry = self.state, self.state.unapplied
+        if not entry or entry["op"] != op:
+            return None
+        self._journal = self.store.results / f"{entry['action']}.json"
+        st.unapplied = None  # on disk it stays until the effects are saved
+        if not self._journal.exists():
+            return None
+        saved = self.store.read_json(self._journal)
+        self._log("result_replayed", f"{op}: kaydedilmiş yanıt uygulanıyor, yeniden sorulmadı", op=op,
+                  action=entry["action"])
+        return AgentResult(data=saved["data"], session_id=saved["session_id"], denials=saved["denials"],
+                           hidden_files=saved["hidden_files"])
 
     # --- scheduling ----------------------------------------------------------------------
 
@@ -306,6 +477,7 @@ class Runner:
                     review = st.reviews[rid] = ReviewState(rid, title, list(members))
                 elif review.status != "REPAIRING":
                     continue
+                review.task_ids = list(members)
                 commits = {c for t in members for c in st.tasks[t].commits}
                 review.commits = [c for c in self.git.rev_list(st.baseline_commit, st.head) if c in commits]
                 review.base = self.git.parent(review.commits[0]) if review.commits else st.head
@@ -315,32 +487,75 @@ class Runner:
                           base=review.base, head=review.head)
         self._save()
 
+    def _order(self) -> list[str]:
+        base = [t for m in self.plan["milestones"] for t in m["task_ids"]]
+        rank = {t: i for i, t in enumerate(self.plan["priority"])}
+        return sorted(base, key=lambda t: rank.get(t, len(rank)))
+
     def _next_steps(self) -> list[tuple[str | None, Callable[[], None]]]:
         """Candidate operations in priority order, at most a few; provider None needs no model."""
         st = self.state
-        order = [t for m in self.plan["milestones"] for t in m["task_ids"]]
+        order = self._order()
+        owner = st.partial["task_id"] if st.partial else None
         steps: list[tuple[str | None, Callable[[], None]]] = []
         for tid in order:
-            if st.tasks[tid].status == "IMPLEMENTED":
+            if st.tasks[tid].status == "IMPLEMENTED" and owner in (None, tid):
                 return [(None, lambda t=tid: self._verify(t))]
+            if st.tasks[tid].pending_requests:
+                return [(None, lambda t=tid: self._run_requests(t))]
         for review in st.reviews.values():
             if review.status == "REVIEW_PENDING":
                 steps.append(("codex", lambda r=review: self._review(r)))
                 break
-        for tid in order:
-            if st.tasks[tid].status == "AWAITING_DECISION":
-                steps.append(("codex", lambda t=tid: self._decide(t)))
-                break
+        if st.replan_requested and self.config.dynamic_planning:
+            steps.append(("codex", self._replan))
         for wanted in ("IMPLEMENTING", "NEEDS_REPAIR", "PENDING"):
-            ready = [t for t in order if st.tasks[t].status == wanted
+            ready = [t for t in order if st.tasks[t].status == wanted and owner in (None, t)
                      and (wanted != "PENDING" or self._deps_ready(t))]
             if ready:
                 steps.append(("claude", lambda t=ready[0]: self._implement(t)))
                 break
-        if not steps and all(t.status == "REVIEWED" for t in st.tasks.values()) \
-                and self.config.propose_next_level and not st.next_level_done:
-            steps.append(("codex", self._next_level))
+        # Last, so that several blockers are collected before the architect is asked once.
+        for tid in order:
+            if st.tasks[tid].status == "AWAITING_DECISION":
+                steps.append(("codex", lambda t=tid: self._decide(t)))
+                break
+        if not steps and not self._roadmap_open():
+            steps = self._final_steps()
+            if not steps and self._goal_reached() and self.config.propose_next_level \
+                    and st.next_level_status == "NOT_STARTED":
+                steps.append(("codex", self._next_level))
         return steps
+
+    def _roadmap_open(self) -> list[str]:
+        """Why the roadmap is not complete; empty = ROADMAP_COMPLETE."""
+        st = self.state
+        out = [f"İnsan kararı gerekli: {q}" for q in st.questions]
+        out += [f"İzin gerekli, {t.id}: {t.needs_permission}" for t in st.tasks.values() if t.needs_permission
+                and t.status == "BLOCKED"]
+        out += [f"İnsan kararı gerekli: {r.title}: {r.summary}" for r in st.reviews.values()
+                if r.status == "HUMAN_REQUIRED"]
+        out += [f"{t.id}: {t.blocker}" for t in st.tasks.values() if t.status == "BLOCKED" and not t.needs_permission]
+        out += [f"{o['id']} {o['item'][:100]}: {o['status']}" for o in gates.obligations(self.plan, st)
+                if o["status"] not in gates.SATISFIED]
+        out += [f"{r.title}: {r.status}" for r in st.reviews.values() if r.status not in ("PASS", "HUMAN_REQUIRED")]
+        return out
+
+    def _goal_reached(self) -> bool:
+        return self.state.release_ready_head == self.state.head if self.config.gate else True
+
+    def _available(self, name: str) -> bool:
+        """May this provider be asked now? Follows what other runs learned about the same account."""
+        ps, now = self.state.providers[name], self.clock.now()
+        if self.shared and ps.account:
+            known = self.shared.quota(ps.account)
+            if known and now < parse_iso(known["next_retry_at"]):
+                if not ps.waiting or ps.next_retry_at != known["next_retry_at"]:
+                    quota.adopt_wait(ps, known)
+                return False
+            if not known and ps.waiting and ps.kind == quota.QUOTA:
+                quota.clear_wait(ps)  # another run found the quota renewed
+        return quota.available(ps, now)
 
     def _wait(self, names: list[str]) -> None:
         st = self.state
@@ -359,22 +574,50 @@ class Runner:
         st.next_action = ""
 
     def _finish(self) -> None:
-        st = self.state
-        if all(t.status == "REVIEWED" for t in st.tasks.values()):
-            self._status("COMPLETE")
-            st.finished_at = iso(self.clock.now())
-            st.stop_reason = "Yol haritası tamamlandı ve incelendi"
-            st.next_action = f"Dalı inceleyip birleştirin: {st.branch}"
-            if self.store.next_level_file.exists():
-                st.next_action += f". Sonraki seviye: python -m orchestrator next --run {st.run_id}"
+        st, resume = self.state, f"python -m orchestrator resume --run {self.state.run_id}"
+        if problems := self._roadmap_open():
+            human = st.questions or any(r.status == "HUMAN_REQUIRED" for r in st.reviews.values()) \
+                or any(t.needs_permission and t.status == "BLOCKED" for t in st.tasks.values())
+            self._status("HUMAN_REQUIRED" if human else "BLOCKED")
+            st.stop_reason = "; ".join(problems)[:2000]
+            st.next_action = f"Engelleri inceleyin; yeniden denemek için: {resume} --retry-blocked"
+            if st.questions:
+                st.next_action = f'Yanıtlayın: python -m orchestrator answer --run {st.run_id} --text "..."'
+            elif any(t.needs_permission and t.status == "BLOCKED" for t in st.tasks.values()):
+                st.next_action = ("İzin yetki zarfını değiştirir: komut profilini yapılandırmaya ekleyip yeni bir "
+                                  "çalışma başlatın ya da izinsiz sürdürmek için: " + resume + " --retry-blocked")
             return
-        human = [r.title for r in st.reviews.values() if r.status == "HUMAN_REQUIRED"]
-        blocked = [f"{t.id}: {t.blocker}" for t in st.tasks.values() if t.status == "BLOCKED"]
-        self._status("HUMAN_REQUIRED" if human else "BLOCKED")
-        st.stop_reason = "; ".join([f"İnsan kararı gerekli: {h}" for h in human] + blocked)[:2000] \
-            or "Yürütülebilir görev kalmadı"
-        st.next_action = ("Engelleri inceleyin; yeniden denemek için: python -m orchestrator resume "
-                          f"--run {st.run_id} --retry-blocked")
+        st.finished_at = st.finished_at or iso(self.clock.now())
+        if not self.config.gate:
+            self._status("ROADMAP_COMPLETE")
+            st.stop_reason = ("Yol haritası tamamlandı ve incelendi. Yayın kapıları tanımlı olmadığı için yayına "
+                              "hazırlık DEĞERLENDİRİLMEDİ.")
+        elif problems := self._readiness():
+            st.release_ready_head, st.finished_at = None, None
+            st.final.problems = problems
+            human = (st.final.acceptance or {}).get("verdict") == "HUMAN_REQUIRED" or any(
+                g["required"] and g["status"] in ("UNAVAILABLE", "UNCONFIGURED") for g in st.final.gates)
+            self._status("HUMAN_REQUIRED" if human else "BLOCKED")
+            st.stop_reason = "Yol haritası tamam, ancak yayına hazır değil: " + "; ".join(problems)[:1900]
+            st.next_action = f"Raporu inceleyin; yeni bir kalite döngüsü için: {resume} --retry-blocked"
+            return
+        else:
+            st.final.problems = []
+            self._status("RELEASE_READY")
+            st.stop_reason = ("Üzerinde anlaşılan bütün yayın kapıları bu commit için geçti. Bu, dağıtım izni "
+                              "değildir.")
+        st.next_action = f"Dalı inceleyip birleştirin: {st.branch}"
+        if any(s.owned for s in st.sessions.values()):
+            st.next_action += f". Oturumları geri almak için: python -m orchestrator release --run {st.run_id}"
+        if st.next_level_status == "DONE":
+            st.next_action += f". Sonraki seviye: python -m orchestrator next --run {st.run_id}"
+        elif st.next_level_status == "FAILED":
+            st.next_action += f". Sonraki seviye önerisi üretilemedi; yeniden: {resume} --retry-next-level"
+
+    def _readiness(self) -> list[str]:
+        return gates.readiness_problems(self.plan, self.state, self.config, self.git,
+                                        [p for p in ignored.unexplained(self.git, self.config)
+                                         if p not in self.state.ignored_baseline])
 
     # --- model calls ---------------------------------------------------------------------
 
@@ -384,47 +627,111 @@ class Runner:
         return self.state.op_failures[op]
 
     def _call(self, provider: str, op: str, prompt: str, schema: str, timeout: float,
-              task_id: str | None = None, resume: str | None = None) -> AgentResult:
+              task_id: str | None = None, resume: str | None = None, read_only: bool = False) -> AgentResult:
+        if replayed := self._replay(op):
+            return replayed
+        st, ps = self.state, self.state.providers[provider]
+        session, fork = st.sessions.get(provider), False
+        if session:
+            resume, fork, prompt = self._continue_session(session, prompt)
+        probe = None
+        if self.shared and ps.account and self.shared.quota(ps.account):
+            # The known wait is over. Exactly one run asks whether the account works again.
+            probe = self.shared.probe_lock(ps.account)
+            try:
+                probe.__enter__()
+            except LockError as exc:
+                known = self.shared.quota(ps.account) or {"kind": quota.QUOTA, "message": str(exc), "reset_at": None,
+                                                          "consecutive": 1}
+                quota.adopt_wait(ps, {**known, "next_retry_at": iso(
+                    self.clock.now() + timedelta(seconds=PROBE_BUSY_SECONDS))})
+                return AgentResult(error=quota.ErrorInfo(quota.QUOTA, str(exc)))
+        try:
+            return self._call_provider(provider, op, prompt, schema, timeout, task_id, resume, fork, read_only,
+                                       session)
+        finally:
+            if probe:
+                probe.__exit__()
+
+    def _call_provider(self, provider: str, op: str, prompt: str, schema: str, timeout: float,
+                       task_id: str | None, resume: str | None, fork: bool, read_only: bool,
+                       session: SessionState | None) -> AgentResult:
         st, ps = self.state, self.state.providers[provider]
         base = self._log_base(f"{provider}-{op}")
         atomic_write(self.store.handoffs / f"{base.name}.md", redact(prompt))
-        before = self.git.snapshot() if provider == "codex" else None
-        st.inflight = {"op": "implement" if task_id else op, "task_id": task_id,
-                       "provider": provider, "started_at": iso(self.clock.now())}
+        writes = provider == "claude" and not read_only
+        before = None if writes else self.git.snapshot()
+        hidden_before = self.git.ignored()
+        st.action_seq += 1
+        flight = st.inflight = {
+            "action": f"A{st.action_seq:06d}", "op": "implement" if task_id else op, "name": op, "task_id": task_id,
+            "attempt": st.tasks[task_id].total_attempts + 1 if task_id else None, "provider": provider,
+            "schema": schema, "log": base.name, "head": st.head, "revision": st.plan_revision,
+            "session_id": resume, "started_at": iso(self.clock.now()), "ignored": hidden_before}
         ps.calls += 1
         self._save()
-        self._log("call", f"{provider} → {op}", provider=provider, op=op, log=base.name)
-        request = AgentRequest(op.split(":")[0], prompt, Path(st.worktree), schema, timeout, base, resume)
+        self._log("call", f"{provider} → {op}", provider=provider, op=op, log=base.name, action=flight["action"],
+                  session=resume)
+        worktree = Path(st.worktree)
+        request = AgentRequest(
+            op.split(":")[0], prompt, worktree, schema, timeout, base, resume, fork, read_only,
+            Isolation(self.git.common_dir(), [Path(st.repo), self.store.dir.parent],
+                      [worktree / p for p in ignored.generated(self.git, self.config) if (worktree / p).is_dir()]),
+            on_session=self._session_seen(provider, flight, resume, fork),
+            on_spawn=lambda identity: self._flight(proc=identity),
+            on_compaction=lambda: self._compacted(provider))
+        result = None
         try:
             result = self.adapters[provider].run(request, self.should_stop)
         finally:
             if task_id:
+                moved = self._quarantine(flight)
                 self._capture_partial(task_id)
+                if result:
+                    result.hidden_files = moved
             st.inflight = None
+            if result and result.error is None:
+                if session and not flight.get("seen"):
+                    raise StateError(f"{provider} hangi oturumu kullandığını bildirmedi; sonuç kabul edilmedi.")
+                self._write_journal(flight, result)
+                if session and not session.verified_at:
+                    session.verified_at, session.execution_cwd = iso(self.clock.now()), st.worktree
+            pending, outcome = st.unapplied, result
             self._save()
+            st.unapplied = None  # cleared on disk by the save that contains the effects
         if self.git.head() != st.head or self.git.branch() != st.branch:
             raise StateError(f"{provider} çağrısı sırasında Git HEAD/dal değişti.")
-        if before is not None and self.git.snapshot() != before:
-            raise PolicyError("Salt okunur Codex çağrısı sırasında worktree değişti.")
+        if before is not None and (self.git.snapshot() != before or set(self.git.ignored()) - set(hidden_before)):
+            raise PolicyError(f"Salt okunur {provider.capitalize()} çağrısı sırasında worktree değişti.")
         for key, value in result.usage.items():
             ps.usage[key] = ps.usage.get(key, 0) + value
         if result.session_id and result.session_id not in ps.sessions:
             ps.sessions.append(result.session_id)
         error = result.error
         self.store.event("result", provider=provider, op=op, session=result.session_id,
-                         error=error.kind if error else None,
+                         error=error.kind if error else None, action=flight["action"],
                          message=redact(error.message) if error else None, denials=result.denials)
         if error:
             error.message = redact(error.message)
+            if session and _lost_session(error.message):
+                raise NeedsHuman(
+                    f"{provider} oturumu {resume} sürdürülemedi: {error.message}. Sessizce yeni bir konuşma açılmaz.",
+                    "Oturumun bu hesapta olduğunu doğrulayın. Devamlılık kaybını kabul ediyorsanız: python -m "
+                    f"orchestrator rollover --run {{run}} --provider {provider} --mode handoff --reason ...")
         if error is None or error.kind in RETRYABLE:
-            quota.clear_wait(ps)
+            self._quota_ok(ps)
             if result.extra_usage and not self.config.allow_extra_usage:
-                info = quota.ErrorInfo(quota.QUOTA, "Plan kotası bitti; ücretli ek kullanım kullanılmıyor",
-                                       quota.sane_reset(result.extra_usage_until, self.clock.now()))
-                quota.schedule_wait(ps, info, op, self.clock.now(), self.config, self.rng)
+                message = "Plan kotası bitti; sağlayıcı bu çağrıyı ücretli ek kullanımdan karşıladı"
+                if self.config.on_overage == "stop":
+                    self._halt = (message + ". Bu çağrının ücreti oluşmuş olabilir. Hesabınızda ek kullanımı kapatın, "
+                                  "sonra devam edin.")
+                else:
+                    info = quota.ErrorInfo(quota.QUOTA, message + "; yenilenme bekleniyor",
+                                           quota.sane_reset(result.extra_usage_until, self.clock.now()))
+                    self._quota_hit(ps, info, op)
         elif error.kind in WAIT_KINDS:
             if resume is None or not _lost_session(error.message):
-                quota.schedule_wait(ps, error, op, self.clock.now(), self.config, self.rng)
+                self._quota_hit(ps, error, op)
                 self._log("provider_wait", f"{provider}: {error.kind}: {error.message[:160]}",
                           provider=provider, kind=error.kind, reset_at=ps.reset_at,
                           next_retry_at=ps.next_retry_at)
@@ -434,8 +741,93 @@ class Runner:
         elif not (resume and _lost_session(error.message)):
             quota.clear_wait(ps)
             raise NeedsHuman(f"{provider} {error.kind} hatası: {error.message}")
-        self._save()
+        self._save_keeping(pending if outcome and outcome.error is None else None)
         return result
+
+    def _quarantine(self, flight: dict) -> list[str]:
+        moved = ignored.quarantine_new(self.git, flight.get("ignored", []), self.store.quarantine, flight["action"])
+        if moved:
+            self._log("hidden_files", f"{flight['task_id']}: ignore edilen dosyalar karantinaya alındı",
+                      task=flight["task_id"], paths=moved)
+        return moved
+
+    def _save_keeping(self, pending: dict | None) -> None:
+        """Save bookkeeping while the journalled answer still counts as not applied."""
+        self.state.unapplied = pending
+        self._save()
+        self.state.unapplied = None
+
+    def _flight(self, **data: object) -> None:
+        self.state.inflight.update(data)
+        self._save()
+
+    def _quota_ok(self, ps: ProviderState) -> None:
+        quota.clear_wait(ps)
+        if self.shared:
+            self.shared.clear_quota(ps.account)
+
+    def _quota_hit(self, ps: ProviderState, error: quota.ErrorInfo, op: str) -> None:
+        quota.schedule_wait(ps, error, op, self.clock.now(), self.config, self.rng)
+        if self.shared and error.kind == quota.QUOTA:
+            self.shared.set_quota(ps.account, ps, self.state.run_id)
+
+    # --- provider sessions ---------------------------------------------------------------
+
+    def _continue_session(self, session: SessionState, prompt: str) -> tuple[str | None, bool, str]:
+        """(id to resume, fork?, prompt). Never invents a fresh conversation on its own."""
+        if not session.owned:
+            raise NeedsHuman(f"{session.provider} oturumunun sahipliği bırakılmış.",
+                             "Etkileşimli terminali kapatıp geri alın: python -m orchestrator reclaim --run {run} "
+                             "--confirm-sessions-closed")
+        if session.rollover and session.rollover["mode"] == "fork":
+            return session.active_id, True, prompt
+        if session.rollover:
+            book = ledger.build(self.state, self.plan, self.config)
+            return None, False, prompts.handoff(book, session.rollover["reason"]) + prompt
+        if session.active_id is None and session.origin != "created":
+            raise StateError(f"{session.provider} için etkin oturum kimliği yok.")
+        return session.active_id, False, prompt
+
+    def _session_seen(self, provider: str, flight: dict, resume: str | None, fork: bool):
+        """Runs while the provider process is alive: persist its session before anything can go wrong."""
+        def seen(session_id: str, cwd: str | None) -> None:
+            st = self.state
+            if cwd is not None and Path(cwd).resolve() != Path(st.worktree).resolve():
+                raise StateError(f"{provider} beklenen worktree yerine {cwd} dizininde çalışmaya başladı; çağrı kesildi.")
+            session = st.sessions.get(provider)
+            if session is None:
+                if flight["task_id"]:
+                    st.tasks[flight["task_id"]].session_id = session_id
+            elif resume and not fork:
+                if session_id != resume:
+                    session.history.append({"id": session_id, "generation": session.generation, "at": iso(self.clock.now()),
+                                            "reason": "beklenmeyen kimlik, etkin oturum yapılmadı", "by": provider})
+                    raise StateError(f"{provider} {resume} yerine {session_id} oturumunu açtı; çağrı kesildi, etkin "
+                                     "oturum değiştirilmedi.")
+            elif session.active_id != session_id:
+                self._new_generation(session, session_id)
+            flight.update(session_id=session_id, seen=True)
+            self._save()
+        return seen
+
+    def _new_generation(self, session: SessionState, session_id: str) -> None:
+        st, order = self.state, session.rollover or {"reason": "ilk oturum", "by": session.confirmed_by, "mode": "new"}
+        if self.shared:
+            self.shared.claim(session.provider, session_id, st.run_id, session.confirmed_by)
+        previous = session.active_id
+        if previous:
+            session.generation += 1
+        session.active_id, session.rollover, session.verified_at = session_id, None, None
+        session.history.append({"id": session_id, "generation": session.generation, "previous": previous,
+                                "mode": order["mode"], "reason": order["reason"], "by": order["by"],
+                                "at": iso(self.clock.now())})
+        self._log("session_started", f"{session.provider}: oturum {session_id} (nesil {session.generation})",
+                  provider=session.provider, session=session_id, previous=previous, mode=order["mode"])
+
+    def _compacted(self, provider: str) -> None:
+        if session := self.state.sessions.get(provider):
+            session.compactions += 1
+        self._log("compaction", f"{provider}: sağlayıcı konuşma bağlamını özetledi", provider=provider)
 
     # --- worker --------------------------------------------------------------------------
 
@@ -445,9 +837,12 @@ class Runner:
         self._status("IMPLEMENTING")
         self._save()
         resume = task.session_id
-        result = self._call("claude", f"implement:{tid}",
-                            prompts.implement(spec, task, st, self.plan, bool(st.partial)),
-                            "worker-result", self.config.worker_timeout_seconds, tid, resume)
+        session = st.sessions.get("claude")
+        same_talk = bool(resume) if session is None else bool(session.active_id) and not session.rollover
+        prompt = prompts.commands_done(tid, task.command_results) if task.command_results and same_talk \
+            else prompts.implement(spec, task, st, self.plan, bool(st.partial), self.config)
+        result = self._call("claude", f"implement:{tid}", prompt, "worker-result",
+                            self.config.worker_timeout_seconds, tid, resume)
         error = result.error
         if error and resume and _lost_session(error.message):
             task.session_id = None
@@ -455,6 +850,7 @@ class Runner:
         task.session_id = result.session_id or task.session_id
         if error and error.kind in WAIT_KINDS:
             return
+        task.command_results = ""
         tree = st.partial["tree"] if st.partial else None
         if error and error.kind == quota.TURN_LIMIT:
             # Not a failure: keep going as long as the call made progress.
@@ -464,9 +860,19 @@ class Runner:
             if progressed and task.continuations <= MAX_CONTINUATIONS:
                 self._log("continuation", f"{tid}: tur sınırı, sürdürülüyor", task=tid)
                 return
+        asking = bool(result.data) and result.data["status"] == "RUN_COMMANDS" and result.data["task_id"] == tid
+        if asking and result.data["command_requests"] and not result.hidden_files \
+                and task.command_rounds < self.config.max_command_rounds_per_attempt:
+            task.command_rounds += 1
+            task.continuations, task.progress_tree = 0, ""
+            task.pending_requests = result.data["command_requests"]
+            if problem := self._apply_files(spec, result.data) or self._scope_problem(tid):
+                task.command_results = f"<controller_notice>\n{redact(problem)}\n</controller_notice>\n"
+            self._capture_partial(tid)
+            return
         task.attempts += 1
         task.total_attempts += 1
-        task.continuations, task.progress_tree = 0, ""
+        task.continuations, task.progress_tree, task.command_rounds = 0, "", 0
         if error:
             self._attempt_failed(tid, f"Worker call failed: {error.kind}: {error.message}")
             return
@@ -475,13 +881,29 @@ class Runner:
         task.known_issues = [redact(i) for i in data["known_issues"]]
         if data["task_id"] != tid:
             self._attempt_failed(tid, f"Wrong task_id {data['task_id']!r}; expected {tid!r}.")
+        elif result.hidden_files:
+            self._scope_problem(tid)
+            self._capture_partial(tid)
+            self._attempt_failed(tid, f"You wrote files that Git ignores: {result.hidden_files}. They were removed. "
+                                      "Ignored files and generated directories are not part of a task.")
+        elif asking:
+            self._scope_problem(tid)
+            self._capture_partial(tid)
+            self._attempt_failed(tid, "RUN_COMMANDS without command_requests, or the limit of "
+                                      f"{self.config.max_command_rounds_per_attempt} command rounds per attempt was reached "
+                                      "without finishing the task.")
+        elif data["status"] == "NEEDS_PERMISSION":
+            task.needs_permission = redact(data["permission_request"].strip() or task.worker_summary)[:1000]
+            self._archive(tid)
+            task.blocker = f"Onaylı profillerde olmayan bir işlem gerekiyor: {task.needs_permission}"
+            self._block(tid)
         elif data["status"] == "BLOCKED":
             self._give_up(tid, f"Worker BLOCKED: {task.worker_summary}")
         elif bad := sorted(set(result.denials) - {"Read", "Glob", "Grep"}):
             # Refused reads are harmless; a refused change means the result is incomplete.
             self._attempt_failed(tid, f"Permission denied for tools {bad}. Work within the allowed "
                                       "tools and paths.")
-        elif problem := self._apply_deletions(spec, data["files_to_delete"]) or self._scope_problem(tid):
+        elif problem := self._apply_files(spec, data) or self._scope_problem(tid):
             self._capture_partial(tid)
             self._attempt_failed(tid, problem)
         else:
@@ -496,17 +918,84 @@ class Runner:
             task.status = "IMPLEMENTED"
             self._log("implemented", f"{tid}: uygulandı (iddia), doğrulanacak", task=tid)
 
-    def _apply_deletions(self, spec: dict, paths: list[str]) -> str | None:
-        root = Path(self.state.worktree)
-        for path in paths:
-            reason = path_violation(path, spec["allowed_paths"], self.config, self._roadmap_path())
-            target = root / path
-            if reason or target.is_dir() and not target.is_symlink() or \
-                    not target.parent.resolve().is_relative_to(root.resolve()):
-                return f"files_to_delete refused: {path}: {reason or 'not a regular file'}"
-        for path in paths:
-            (root / path).unlink(missing_ok=True)
+    def _refused(self, path: str, spec: dict) -> str | None:
+        """Why the controller must not touch this path for the worker, or None."""
+        root = Path(self.state.worktree).resolve()
+        if reason := path_violation(path, spec["allowed_paths"], self.config, self._roadmap_path()):
+            return reason
+        if not (root / path).parent.resolve().is_relative_to(root):
+            return "sembolik bağ worktree dışına çıkıyor"
+        return "normal dosya değil" if (root / path).is_dir() and not (root / path).is_symlink() else None
+
+    def _apply_files(self, spec: dict, data: dict) -> str | None:
+        """Deletions and moves requested by the worker; all of them or none."""
+        root, deletes, moves = Path(self.state.worktree), data["files_to_delete"], data["files_to_move"]
+        for path in [*deletes, *(m["source"] for m in moves), *(m["target"] for m in moves)]:
+            if reason := self._refused(path, spec):
+                return f"files_to_delete/files_to_move refused: {path}: {reason}"
+        if len({m["target"] for m in moves}) != len(moves):
+            return "files_to_move refused: two files have the same target"
+        for move in moves:
+            if not (root / move["source"]).exists() or os.path.lexists(root / move["target"]):
+                return f"files_to_move refused: {move['source']} -> {move['target']}: source missing or target exists"
+        try:
+            for path in deletes:
+                (root / path).unlink(missing_ok=True)
+            for move in moves:
+                (root / move["target"]).parent.mkdir(parents=True, exist_ok=True)
+                os.rename(root / move["source"], root / move["target"])
+        except OSError as exc:
+            return f"files_to_delete/files_to_move failed: {exc.strerror}: {exc.filename}"
         return None
+
+    def _run_requests(self, tid: str) -> None:
+        """Broker round: run what the worker asked for and keep the answer for its next call."""
+        st, task, spec = self.state, self.state.tasks[tid], self.specs[tid]
+        self._status("IMPLEMENTING")
+        root, parts = Path(st.worktree), []
+        for number, request in enumerate(task.pending_requests):
+            if number == MAX_REQUESTS:
+                parts.append(f"Only {MAX_REQUESTS} commands run per answer; the rest was ignored.")
+                break
+            label = json.dumps({"profile": request["profile"], "params": {
+                p["name"]: p["value"] for p in request["params"]}}, ensure_ascii=False)
+            try:
+                command = broker.resolve(request, self.config, root)
+            except PolicyError as exc:
+                self._log("command_refused", f"{tid}: komut reddedildi: {exc}", task=tid, request=label[:500])
+                parts.append(f"{label}\nREFUSED: {exc}")
+                continue
+            before = self._work_tree()
+            check = self._execute(command, "command", tid)
+            notes = self._settle(before, command, f"{tid}-{task.command_rounds}", spec["allowed_paths"])
+            self._log("command", f"{tid}: {command.id} → {check['returncode']}", task=tid, id=command.id,
+                      argv=command.argv, returncode=check["returncode"], log=check["log"])
+            if check["returncode"] == 0 and command.id in {c.id for c in self.config.verification}:
+                self._passed[(before, command.id)] = check  # the later verification of this tree may reuse it
+            parts.append(f"{label}\nexit code {check['returncode']}\n{check['excerpt']}" + (f"\nNOTE: {notes}" if notes else ""))
+        self._capture_partial(tid)
+        task.pending_requests = []
+        task.command_results += "<command_results>\n" + "\n\n".join(parts) + "\n</command_results>"
+
+    def _work_tree(self) -> str:
+        return self.state.partial["tree"] if self.state.partial else self.git.tree_of(self.state.head)
+
+    def _settle(self, before: str, command: Command, label: str, scope: list[str] | None = None) -> str:
+        """After a command: keep declared outputs that are in the task's scope, undo everything else."""
+        after = self.git.snapshot()
+        notes = []
+        if after != before:
+            changed = [path for _, _, path in self.git.changes(before, after)]
+            keep = [p for p in changed if scope is not None and any(matches(p, w) for w in command.writes)
+                    and not path_violation(p, scope, self.config, self._roadmap_path())]
+            if undo := [p for p in changed if p not in keep]:
+                self.git.revert_paths(undo, source=before) if keep else self.git.restore(before)
+                notes.append(f"changes by the command were undone: {undo[:20]}")
+        if moved := ignored.enforce(self.git, self.config, self.state.ignored_baseline, self.store.quarantine, label):
+            self._log("hidden_files", f"{command.id}: beklenmeyen ignore edilen dosyalar karantinada", id=command.id,
+                      paths=moved)
+            notes.append(f"unexpected ignored files were removed: {moved[:20]}")
+        return "; ".join(notes)
 
     def _roadmap_path(self) -> list[str]:
         path = Path(self.state.roadmap_path)
@@ -544,10 +1033,9 @@ class Runner:
         else:
             task.status = "IMPLEMENTING"
 
-    def _give_up(self, tid: str, reason: str) -> None:
-        """Archive the unfinished work under a ref so independent tasks start from a clean tree."""
+    def _archive(self, tid: str) -> None:
+        """Keep unfinished work under a ref so that other tasks start from a clean tree."""
         st, task = self.state, self.state.tasks[tid]
-        task.blocker = reason[:3000]
         clean, tree = self.git.tree_of(st.head), self.git.snapshot()
         if tree != clean:
             commit = self.git.commit_tree(tree, st.head, f"Archived unfinished work: {tid}\n")
@@ -555,6 +1043,12 @@ class Runner:
             self.git.keep_ref(task.archived_ref, commit)
             self.git.restore(clean)
         st.partial, task.session_id, task.no_change_claims = None, None, 0
+        task.pending_requests, task.command_results, task.command_rounds = [], "", 0
+
+    def _give_up(self, tid: str, reason: str) -> None:
+        task = self.state.tasks[tid]
+        task.blocker = reason[:3000]
+        self._archive(tid)
         if self.config.consult_codex_on_blocker and not task.consulted:
             task.status = "AWAITING_DECISION"
             self._log("blocker", f"{tid}: takıldı, mimara sorulacak", task=tid, reason=reason)
@@ -583,12 +1077,17 @@ class Runner:
         self._save()
         try:
             done = run_process(argv, cwd=root, env=command_env(self.config), log_base=base,
-                               timeout=command.timeout_seconds, should_stop=self.should_stop)
+                               timeout=command.timeout_seconds, should_stop=self.should_stop,
+                               on_spawn=lambda identity: self._flight(proc=identity),
+                               limits=command_limits(self.config))
         except OSError as exc:
             raise NeedsHuman(f"Komut başlatılamadı: {command.id}: {exc}") from exc
         code = 124 if done.timed_out else 125 if done.output_overflow else done.returncode
+        if code == 1 and done.stderr.startswith("bwrap: execvp "):
+            code = 127  # the program does not exist: that is not a failed check
         output = redact((done.stdout[-EXCERPT:] + "\n" + done.stderr[-EXCERPT:]).strip())
         st.inflight = None
+        self._stdout = done.stdout
         return {"id": command.id, "argv": command.argv, "returncode": code,
                 "seconds": round(done.duration, 1), "log": f"{base.name}.stdout.log",
                 "excerpt": output[-EXCERPT:]}
@@ -596,20 +1095,27 @@ class Runner:
     def _verify(self, tid: str) -> None:
         st, task, spec = self.state, self.state.tasks[tid], self.specs[tid]
         self._status("VERIFYING")
-        tree = st.partial["tree"] if st.partial else self.git.tree_of(st.head)
+        tree = self._work_tree()
         task.checks = []
         for command in self.config.verification:
             if not command.always and command.id not in spec["verification_ids"]:
+                continue
+            if known := self._passed.get((tree, command.id)):
+                task.checks.append({**known, "reused": True})  # same content, same command, already passed
                 continue
             try:
                 check = self._execute(command, "verify", tid)
             finally:
                 if self.git.head() != st.head:
                     raise StateError("Doğrulama komutu Git HEAD değerini değiştirdi.")
-                if self.git.snapshot() != tree:
-                    self.git.restore(tree)  # generated files are never committed
+                self._settle(tree, command, f"{tid}-verify")  # generated files are never committed
                 st.inflight = None
             task.checks.append(check)
+            if check["returncode"] == 127 and "/" not in command.argv[0]:
+                raise NeedsHuman(f"Doğrulama komutu {command.id} çalıştırılamıyor: '{command.argv[0]}' sandbox içinde "
+                                 "bulunamadı. Bunu hiçbir model düzeltemez; aracı kurun veya readonly_paths ekleyin.")
+            if check["returncode"] == 0:
+                self._passed[(tree, command.id)] = check
             self._log("check", f"{tid}: {command.id} → {check['returncode']}", task=tid, id=command.id,
                       argv=command.argv, returncode=check["returncode"], seconds=check["seconds"])
         failed = [c for c in task.checks if c["returncode"] != 0]
@@ -640,23 +1146,48 @@ class Runner:
     def _checkpointed(self, tid: str, commit: str | None, paths: list[str]) -> None:
         st, task = self.state, self.state.tasks[tid]
         if commit:
+            repaired = bool(task.commits)
             st.head = commit
             task.commits.append(commit)
             task.changed_paths = sorted({*task.changed_paths, *paths})
-        task.status, task.blocker, task.feedback = "VERIFIED", None, []
+            if repaired:
+                self._reopen(decisions.dependents(self.plan, {tid}))
+            for review in st.reviews.values():
+                if review.status == "PASS" and tid in review.task_ids:
+                    review.status = "REPAIRING"  # it passed without this commit
+        self._finished_tasks += not task.verified_commit or bool(commit)
+        # Checked again without a change: an existing review stays valid.
+        reviews = [r.status for r in st.reviews.values() if tid in r.task_ids]
+        kept = not commit and "PASS" in reviews and "REPAIRING" not in reviews
+        task.status, task.blocker, task.feedback = "REVIEWED" if kept else "VERIFIED", None, []
         task.session_id, task.repairing = None, False
+        task.verified_commit, task.verified_revision = st.head, st.plan_revision
         st.partial = st.inflight = None
-        self._finished_tasks += 1
         self._save()
+        if self.plan:
+            ledger.write(self.store, st, self.plan, self.config)
         self._log("checkpoint", f"{tid}: doğrulandı, commit {commit[:12] if commit else '(değişiklik yok)'}",
                   task=tid, commit=commit)
+
+    def _reopen(self, ids: set[str]) -> None:
+        """The basis of these finished tasks changed: check them again, and review them again if needed."""
+        st = self.state
+        for tid in ids:
+            task = st.tasks[tid]
+            if task.status not in DONE_STATES:
+                continue
+            for review in st.reviews.values():
+                if task.status == "REVIEWED" and review.status == "PASS" and tid in review.task_ids:
+                    review.status = "REPAIRING"
+            task.status = "IMPLEMENTED"
+            self._log("reopened", f"{tid}: bağlı olduğu iş değişti, yeniden doğrulanacak", task=tid)
 
     # --- architect -----------------------------------------------------------------------
 
     def _review(self, review: ReviewState) -> None:
         st = self.state
         self._status("MILESTONE_REVIEW")
-        result = self._call("codex", f"review:{review.id}", prompts.review(review, st, self.plan), "review",
+        result = self._call("codex", f"review:{review.id}", prompts.review(review, st, self.plan, self.config), "review",
                             self.config.review_timeout_seconds)
         if result.error and result.error.kind in WAIT_KINDS:
             return
@@ -664,15 +1195,19 @@ class Runner:
         if not problem:
             data = result.data
             verdict, findings = data["verdict"], data["findings"]
-            unknown = {f["task_id"] for f in findings} - set(review.task_ids)
+            operator = review.id.startswith("operator:")
+            unknown = {f["task_id"] for f in findings} - set([OPERATOR] if operator else review.task_ids)
             if unknown:
                 problem = f"İnceleme bilinmeyen görevlere atıf yapıyor: {sorted(unknown)}"
             elif verdict == "CHANGES_REQUIRED" and not findings:
                 problem = "CHANGES_REQUIRED kararı bulgu içermiyor"
             elif verdict == "PASS" and any(f["severity"] != "minor" for f in findings):
                 verdict = "CHANGES_REQUIRED"  # contradictory answer: the strict reading wins
+        outcome = None
+        if not problem:
+            outcome, problem = self._evaluate(data, review.id)
         if problem:
-            self._log("review_invalid", f"Geçersiz inceleme: {problem}", review=review.id)
+            self._log("review_invalid", f"Geçersiz inceleme: {problem}", review=review.id, reason=problem)
             if self._op_failed(review.id) >= 2:
                 review.status, review.summary = "HUMAN_REQUIRED", problem
             return
@@ -681,7 +1216,12 @@ class Runner:
                                "commits": review.commits, "findings": findings})
         self._log("review", f"{review.title}: {verdict}", review=review.id, verdict=verdict,
                   findings=len(findings))
-        if verdict == "PASS":
+        st.op_failures.pop(review.id, None)
+        if operator and verdict == "CHANGES_REQUIRED" and any(d["type"] == "ADD_TASK" for d in outcome.accepted):
+            review.status = "PASS"  # the findings on the operator's commits became tasks
+        elif operator and verdict != "PASS":
+            review.status = "HUMAN_REQUIRED"
+        elif verdict == "PASS":
             review.status = "PASS"
             for tid in review.task_ids:
                 st.tasks[tid].status = "REVIEWED"
@@ -702,17 +1242,115 @@ class Runner:
                 st.tasks[tid].status = "BLOCKED"
         else:
             review.status = "HUMAN_REQUIRED"
+        self._adopt(outcome)
+
+    # --- technical plan management ---------------------------------------------------------
+
+    def _evaluate(self, data: dict, op: str) -> tuple[decisions.Outcome, str | None]:
+        """Check the typed decisions of an answer without applying them. A refusal is recorded and explained."""
+        st = self.state
+        outcome = decisions.evaluate(self.plan, data, st, self.config, self.git)
+        if not outcome.problems:
+            st.op_feedback.pop(op, None)
+            return outcome, None
+        problems = [redact(p) for p in outcome.problems[:30]]
+        st.op_feedback[op] = problems
+        st.rejected_decisions = [*st.rejected_decisions, {
+            "op": op, "at": iso(self.clock.now()), "revision": st.plan_revision, "problems": problems,
+            "decisions": [{k: d[k] for k in ("decision_id", "type", "task_ids", "rationale")}
+                          for d in data["decisions"]]}][-100:]
+        self._log("decisions_rejected", f"Yönetim kararları reddedildi: {problems[0]}", op=op, problems=problems)
+        return outcome, "Yönetim kararları reddedildi: " + "; ".join(problems[:5])
+
+    def _adopt(self, outcome: decisions.Outcome) -> None:
+        """Turn an accepted batch into a new plan revision. Effects and revision are saved together."""
+        st = self.state
+        if not outcome.accepted:
+            return
+        self._new_revision(outcome.plan, outcome.accepted)
+        st.questions += outcome.questions
+        st.replan_requested = False
+        for action, tid, text in outcome.effects:
+            text, owner = redact(text), st.partial and st.partial["task_id"] == tid
+            if action == "add":
+                origin, replans = outcome.lineage[tid]
+                st.tasks[tid] = TaskState(tid, origin=origin, replans=replans)
+                continue
+            task = st.tasks[tid]
+            if action == "update":
+                task.feedback.append(f"GUIDANCE from the architect: the task definition changed: {text}")
+                continue
+            if owner or action in ("cancel", "block"):
+                self._archive(tid)
+            if action == "cancel":
+                task.status, task.blocker = "CANCELLED", None
+                for rid, review in list(st.reviews.items()):
+                    review.task_ids = [t for t in review.task_ids if t != tid]
+                    if not review.task_ids and not rid.startswith("operator:"):
+                        del st.reviews[rid]
+            elif action == "block":
+                task.blocker = text
+                self._block(tid)
+            elif action == "replan":
+                task.status = "NEEDS_REPAIR" if task.commits else "PENDING"
+                task.replans, task.attempts, task.consulted, task.blocker = task.replans + 1, 0, False, None
+                task.feedback = [f for f in task.feedback if f.startswith("REVIEW")] + [
+                    f"GUIDANCE from the architect: {text}"]
+                for review in st.reviews.values():
+                    if tid in review.task_ids and review.status == "FAILED":
+                        review.status = "REPAIRING"
+            elif action == "reject":
+                task.status, task.repairing, task.attempts = "NEEDS_REPAIR", True, 0
+                task.feedback = [f"REVIEW (architect): {text}"]
+                for review in st.reviews.values():
+                    if tid in review.task_ids and review.status in ("PASS", "REVIEW_PENDING"):
+                        review.status = "REPAIRING"
+        self._log("plan_revision", f"Teknik plan revizyonu {st.plan_revision}: "
+                  + ", ".join(f"{d['type']}({d['decision_id']})" for d in outcome.accepted),
+                  revision=st.plan_revision, hash=st.plan_revision_hash,
+                  decisions=[{k: d[k] for k in ("decision_id", "type", "task_ids", "rationale")}
+                             for d in outcome.accepted], questions=outcome.questions)
+
+    def _replan(self) -> None:
+        """The operator answered a question: let the architect turn the answer into plan decisions."""
+        st = self.state
+        self._status("MILESTONE_REVIEW")
+        result = self._call("codex", "manage", prompts.manage(st, self.plan, self.config), "decision",
+                            self.config.review_timeout_seconds)
+        if result.error and result.error.kind in WAIT_KINDS:
+            return
+        outcome, problem = (None, result.error.message) if result.error else self._evaluate(result.data, "manage")
+        if problem:
+            if self._op_failed("manage") >= 2:
+                st.op_failures.pop("manage")
+                raise NeedsHuman(f"Codex yanıtınızı geçerli plan kararlarına çeviremedi: {problem}")
+            return
+        st.op_failures.pop("manage", None)
+        st.replan_requested = False
+        self._adopt(outcome)
 
     def _decide(self, tid: str) -> None:
         task = self.state.tasks[tid]
         self._status("MILESTONE_REVIEW")
-        result = self._call("codex", f"decision:{tid}", prompts.decision(self.specs[tid], task), "decision",
-                            self.config.review_timeout_seconds)
+        op = f"decision:{tid}"
+        result = self._call("codex", op, prompts.decision(self.specs[tid], task, self.state, self.plan, self.config),
+                            "decision", self.config.review_timeout_seconds)
         if result.error and result.error.kind in WAIT_KINDS:
             return
-        if result.error and self._op_failed(f"decision:{tid}") < 2:
+        outcome, problem = (None, result.error.message) if result.error else self._evaluate(result.data, op)
+        if not problem and result.data["decision"] == "REPLAN" and tid not in {e[1] for e in outcome.effects}:
+            problem = f"REPLAN contains no decision that changes task {tid}"
+            self.state.op_feedback[op] = [problem]
+        if problem and self._op_failed(op) < 2:
             return
+        self.state.op_failures.pop(op, None)
+        if problem:
+            outcome, result.data = None, None
         task.consulted = True
+        if outcome:
+            self._adopt(outcome)
+            if tid in {e[1] for e in outcome.effects}:
+                return  # the plan change decides what happens to this task
         decision = result.data["decision"] if result.data else "BLOCKED"
         self._log("decision", f"{tid}: mimar kararı {decision}", task=tid, decision=decision)
         if decision == "RETRY_WITH_GUIDANCE":
@@ -725,6 +1363,132 @@ class Runner:
                 task.blocker = f"{task.blocker}\nMimar ({decision}): {result.data['guidance']}"
             self._block(tid)
 
+    # --- final validation ------------------------------------------------------------------
+
+    def _final_steps(self) -> list[tuple[str | None, Callable[[], None]]]:
+        """ROADMAP_COMPLETE reached: gates, developer audit, architect acceptance, each once per commit."""
+        st, final = self.state, self.state.final
+        if not self.config.gate or st.release_ready_head == st.head:
+            return []
+        if (final.head, final.revision) != (st.head, st.plan_revision) or not final.gates:
+            return [(None, self._run_gates)]
+        if any(g["required"] and g["status"] in ("UNAVAILABLE", "UNCONFIGURED") for g in final.gates):
+            return []  # no model can repair this; asking one would only spend quota
+        if final.audit is None:
+            return [("claude", self._audit)]
+        if final.acceptance is None:
+            return [("codex", self._accept)]
+        return []
+
+    def _run_gates(self) -> None:
+        st = self.state
+        self._status("ROADMAP_COMPLETE")
+        self._log("roadmap_complete", "Yol haritası tamamlandı; yayın kapıları denetleniyor", head=st.head,
+                  revision=st.plan_revision)
+        self._status("FINAL_VALIDATION")
+        tree, checks = self.git.tree_of(st.head), {}
+        for command in self.config.verification:
+            if not any(command.id in g.checks for g in self.config.gate):
+                continue
+            try:  # always executed afresh: this is the evidence for the release decision
+                check = self._execute(command, "gate")
+            finally:
+                if self.git.head() != st.head:
+                    raise StateError("Kapı komutu Git HEAD değerini değiştirdi.")
+                self._settle(tree, command, f"gate-{command.id}")
+                st.inflight = None
+            checks[command.id] = {**check, "stdout": self._stdout}
+            self._log("gate_check", f"Kapı kontrolü {command.id} → {check['returncode']}", id=command.id,
+                      argv=command.argv, returncode=check["returncode"], log=check["log"])
+        previous = st.final
+        st.final = FinalState(
+            cycle=previous.cycle + 1, head=st.head, revision=st.plan_revision,
+            gates=gates.evaluate(self.config, checks), signatures=previous.signatures, carried=previous.carried,
+            history=previous.history,
+            checks={cid: {k: v for k, v in c.items() if k != "stdout"} for cid, c in checks.items()})
+        self._log("gates", "Yayın kapıları: " + ", ".join(f"{g['id']}={g['status']}" for g in st.final.gates),
+                  cycle=st.final.cycle, head=st.head, results={g["id"]: g["status"] for g in st.final.gates})
+
+    def _audit(self) -> None:
+        st = self.state
+        self._status("FINAL_VALIDATION")
+        result = self._call("claude", "audit", prompts.audit(st, self.plan, self.config), "audit",
+                            self.config.worker_timeout_seconds, read_only=True)
+        if result.error and result.error.kind in WAIT_KINDS:
+            return
+        problem = result.error.message if result.error else None
+        if not problem and len({f["id"] for f in result.data["findings"]}) != len(result.data["findings"]):
+            problem = "bulgu kimlikleri benzersiz değil"
+        if problem:
+            self._log("audit_invalid", f"Kalite taraması tamamlanamadı: {problem}", reason=problem)
+            if self._op_failed("audit") >= self.config.max_worker_attempts_per_task:
+                st.op_failures.pop("audit")
+                raise NeedsHuman(f"Kalite taraması tamamlanamadı: {problem}")
+            return
+        st.op_failures.pop("audit", None)
+        st.final.audit = json.loads(redact(json.dumps(result.data, ensure_ascii=False)))
+        self._log("audit", f"Kalite taraması: {len(result.data['findings'])} bulgu", findings=len(result.data["findings"]))
+
+    def _accept(self) -> None:
+        """The architect judges aggregated evidence once per cycle; the controller has the last word."""
+        st, final = self.state, self.state.final
+        self._status("FINAL_VALIDATION")
+        failed = {cid: c["excerpt"] for cid, c in final.checks.items() if c["returncode"]}
+        result = self._call("codex", "acceptance", prompts.acceptance(st, self.plan, self.config, failed), "acceptance",
+                            self.config.plan_timeout_seconds)
+        if result.error and result.error.kind in WAIT_KINDS:
+            return
+        data, outcome, problems = result.data, None, []
+        if result.error:
+            problems = [result.error.message]
+        else:
+            problems = gates.acceptance_problems(data, self.plan, st, self.config, self.git)
+            if data["verdict"] == "ACCEPT" and data["decisions"]:
+                problems.append("ACCEPT must not contain decisions")
+            if data["verdict"] == "CHANGES_REQUIRED" and not data["decisions"]:
+                problems.append("CHANGES_REQUIRED must contain the decisions that repair the problems")
+            if data["verdict"] == "ACCEPT" and not problems:
+                final.acceptance = data
+                problems = self._readiness()
+                final.acceptance = None
+            if not problems and data["verdict"] == "CHANGES_REQUIRED":
+                outcome, problem = self._evaluate(data, "acceptance")
+                problems = [problem] if problem else []
+        if problems:
+            st.op_feedback["acceptance"] = [redact(p) for p in problems[:30]]
+            self._log("acceptance_invalid", f"Nihai değerlendirme kabul edilmedi: {problems[0]}", problems=problems)
+            if self._op_failed("acceptance") >= 2:
+                st.op_failures.pop("acceptance")
+                if data:  # keep it as evidence of why the run is not ready
+                    final.acceptance = {**data, "verdict": "INVALID", "problems": st.op_feedback["acceptance"]}
+                else:
+                    raise NeedsHuman("Codex geçerli bir nihai değerlendirme üretemedi: " + "; ".join(problems[:5]))
+            return
+        st.op_failures.pop("acceptance", None)
+        st.op_feedback.pop("acceptance", None)
+        final.acceptance = data
+        final.history.append({"cycle": final.cycle, "head": st.head, "revision": st.plan_revision,
+                              "verdict": data["verdict"], "summary": redact(data["summary"]),
+                              "gates": {g["id"]: g["status"] for g in final.gates}, "at": iso(self.clock.now())})
+        self._log("acceptance", f"Nihai değerlendirme (döngü {final.cycle}): {data['verdict']}", verdict=data["verdict"],
+                  cycle=final.cycle, head=st.head)
+        final.carried = [{**f, "id": f["id"] if f["id"] in {c["id"] for c in final.carried} else
+                          f"C{final.cycle}-{f['id']}"[:64]} for f in data["findings"]
+                         if f["severity"] in gates.SEVERE and f["resolution"] == "OPEN"]
+        if data["verdict"] == "ACCEPT":
+            st.release_ready_head = st.head
+        elif data["verdict"] == "CHANGES_REQUIRED":
+            signature = canonical_hash([
+                sorted((g["id"], g["status"]) for g in final.gates if g["status"] not in ("PASS", "NOT_APPLICABLE")),
+                sorted(c["id"] for c in data["criteria"] if c["status"] != "MET"),
+                sorted((f["severity"], f["file"]) for f in data["findings"] if f["resolution"] == "OPEN")])
+            if signature in final.signatures or final.cycle >= self.config.max_quality_cycles:
+                self._log("no_progress", "Kalite döngüsü ilerlemiyor veya sınıra ulaştı; yeni onarım görevi açılmadı",
+                          cycle=final.cycle, repeated=signature in final.signatures)
+                return
+            final.signatures.append(signature)
+            self._adopt(outcome)
+
     def _next_level(self) -> None:
         st = self.state
         self._status("NEXT_LEVEL")
@@ -734,8 +1498,10 @@ class Runner:
             return
         if result.error:
             if self._op_failed("next_level") >= 2:
-                st.next_level_done = True  # the roadmap itself is complete; only the proposal is missing
+                st.op_failures.pop("next_level")
+                st.next_level_status = "FAILED"  # does not change what was reached; only the proposal is missing
                 st.next_level_summary = f"Öneri üretilemedi: {result.error.message}"
+                self._log("next_level_failed", st.next_level_summary, reason=result.error.message)
             return
         rank = {"high": 0, "medium": 1, "low": 2}
         lines = ["# Sonraki Geliştirme Seviyesi (ÖNERİ — onaylanmadı)", "", result.data["summary"], ""]
@@ -745,15 +1511,15 @@ class Runner:
                       f"- Gerekçe: {item['rationale']}", f"- Kanıt: {item['evidence']}",
                       "- Kabul ölçütleri:", *[f"  - {c}" for c in item["acceptance_criteria"]], ""]
         atomic_write(self.store.next_level_file, "\n".join(lines))
-        st.next_level_done, st.next_level_summary = True, result.data["summary"]
+        st.next_level_status, st.next_level_summary = "DONE", result.data["summary"]
         self._log("next_level", "NEXT_LEVEL.md hazırlandı")
 
 
 def _lost_session(message: str) -> bool:
     text = message.lower()
-    return "no conversation found" in text or "session id" in text and "not found" in text
+    return "no conversation found" in text or "no rollout found" in text or \
+        "session id" in text and "not found" in text
 
 
 def _dump(data: dict) -> str:
-    import json
     return json.dumps(data, indent=2, ensure_ascii=False)

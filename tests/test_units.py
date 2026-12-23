@@ -165,12 +165,12 @@ class Schemas(unittest.TestCase):
                     walk(sub)
             elif node.get("type") == "array":
                 walk(node["items"])
-        for name in ("plan", "review", "decision", "worker-result", "next-level"):
+        for name in ("plan", "review", "decision", "worker-result", "next-level", "audit", "acceptance"):
             walk(load_schema(name))
 
     def test_validation(self):
         validate(plan({"M": [task("T1")]}), load_schema("plan"))
-        good = {"decision": "BLOCKED", "guidance": "g"}
+        good = {"decision": "BLOCKED", "guidance": "g", "base_revision": 1, "decisions": []}
         validate(good, load_schema("decision"))
         for bad in ({}, {**good, "x": 1}, {**good, "decision": "MAYBE"}, {**good, "guidance": 3}, [], None):
             with self.subTest(bad), self.assertRaises(SchemaError):
