@@ -1,0 +1,21 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "decision",
+    "guidance"
+  ],
+  "properties": {
+    "decision": {
+      "type": "string",
+      "enum": [
+        "RETRY_WITH_GUIDANCE",
+        "BLOCKED",
+        "HUMAN_REQUIRED"
+      ]
+    },
+    "guidance": {
+      "type": "string"
+    }
+  }
+}

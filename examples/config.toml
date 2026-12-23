@@ -1,0 +1,57 @@
+# ai-orchestrator yapılandırması. Projeye göre kopyalayıp düzenleyin; hedef deponun DIŞINDA tutun.
+# Plan üretilirken içeriği sabitlenir ve plan hash'ine dahil edilir: sonradan değişiklik yeni plan ister.
+
+# Güvenlik kilidi: README'yi ve duman testini tamamlayana kadar false bırakın.
+enable_real_adapters = false
+
+# --- Sınırlar (çağrı/token kotası değildir; yalnızca hatalı döngüleri keser) ---
+max_worker_attempts_per_task = 3
+max_review_repair_rounds = 1
+claude_max_turns_per_call = 20        # dolunca görev ilerliyorsa aynı oturumla sürdürülür
+worker_timeout_seconds = 1800
+review_timeout_seconds = 600
+plan_timeout_seconds = 1800
+
+# --- Politika ---
+require_human_plan_approval = true    # false kabul edilmez
+allow_remote_push = false             # true kabul edilmez
+allow_deploy = false                  # true kabul edilmez
+allow_dependency_changes = false      # package.json, pyproject.toml vb. değişebilir mi?
+allow_extra_usage = false             # Claude'un ücretli ek kullanımına geçilirse kotayı bekle
+protected_paths = []                  # worker'ın asla değiştiremeyeceği ek yollar (glob)
+
+# --- Codex'i az kullan ---
+consult_codex_on_blocker = true       # takılan görev başına en fazla bir danışma
+propose_next_level = true             # yol haritası bitince NEXT_LEVEL.md önerisi
+
+# --- Yenilenme zamanı bildirilmezse kullanılacak aralıklar ---
+quota_fallback_probe_initial_seconds = 1800
+quota_fallback_probe_max_seconds = 21600
+
+# --- CLI'lar (boş model = CLI varsayılanı) ---
+codex_bin = "codex"
+codex_model = ""
+codex_ignore_user_config = true
+claude_bin = "claude"
+claude_model = ""
+
+# --- Test/kurulum komutlarının sandbox'ı ---
+sandbox_mode = "bwrap"
+# Ev dizini gizlidir. Araçlar oradaysa salt okunur açın, örn. ["~/.nvm"]
+readonly_paths = []
+env_passthrough = []
+
+# Yeni worktree'de git dışı dosyalar (node_modules, .venv) bulunmaz. Gerekirse kurulum ekleyin:
+# [[setup]]
+# id = "deps"
+# argv = ["npm", "ci"]
+# network = true
+# timeout_seconds = 900
+
+# Çalıştırılabilecek TEK komutlar bunlardır. En az bir tane zorunludur.
+[[verification]]
+id = "tests"
+argv = ["python3", "-m", "unittest", "discover", "-q"]
+timeout_seconds = 900
+cwd = "."
+always = true                         # her görevden sonra çalıştır
