@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from . import gates
 from .errors import OrchestratorError
 from .gates import obligations
 from .gitops import Git
@@ -212,7 +213,9 @@ def _final(st: RunState) -> list[str]:
         out += [f"- ölçüt {c['id']}: {c['status']} — {_cell(c['evidence'])} ({', '.join(c['evidence_refs']) or '-'})"
                 for c in final.acceptance["criteria"]]
         out += [f"- bulgu {f['id']} [{f['severity']}] {f['resolution']}: {_cell(f['reason'] or f['description'])}"
-                for f in final.acceptance["findings"]]
+                + (f" (kanıt: {_cell(', '.join(proof))})" if (proof := [
+                    *f.get("evidence_refs", []), *(e["path"] for e in f.get("code_evidence", []))]) else "")
+                for f in gates.judged(final.acceptance, st)]
     if len(final.history) > 1:
         out += ["", "Önceki döngüler:"] + [f"- {h['cycle']}: {h['verdict']} @ `{h['head'][:12]}` — {_cell(h['summary'])}"
                                            for h in final.history[:-1]]

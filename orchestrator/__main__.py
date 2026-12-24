@@ -13,7 +13,7 @@ from . import __version__
 from .adapters.base import AgentRequest, Isolation
 from .adapters.claude import ClaudeAdapter
 from .adapters.codex import CodexAdapter
-from .controller import CLOSED, OVERAGE, Orchestrator, preflight
+from .controller import CLOSED, OVERAGE, Orchestrator, missing_evidence, preflight, security_fingerprint
 from .errors import ApprovalError, ConfigError, OrchestratorError
 from .policy import Config, billing_variables, load_config
 from .reporting import STATUS_TR
@@ -288,10 +288,14 @@ def _dispatch(args: argparse.Namespace) -> int:
         config = load_config(args.config)
         if not config.enable_real_adapters:
             raise ApprovalError("Önce yapılandırmada enable_real_adapters = true yapın.")
+        # Nothing real is started before the isolation was proven for this version and configuration.
+        versions, fingerprint = preflight(config, resume=True), security_fingerprint(config)
+        if missing := missing_evidence(config, {args.provider: versions[args.provider]}, orch.shared, None, True):
+            raise ApprovalError("Duman testi başlatılmadı, çağrı yapılmadı: " + "; ".join(missing))
         result = smoke(args.provider, config)
         _say(json.dumps(result, indent=2, ensure_ascii=False))
         if result["ok"]:
-            orch.shared.add_receipt("smoke", args.provider, {"version": result["version"], "checks": result["checks"]})
+            orch.shared.add_receipt("smoke", args.provider, fingerprint, {"version": result["version"], "checks": result["checks"]})
         return 0 if result["ok"] else 1
     elif cmd == "verify-isolation":
         from .rehearsal import verify_isolation
@@ -299,7 +303,7 @@ def _dispatch(args: argparse.Namespace) -> int:
         if config.agent_isolation != "strict":
             raise ConfigError("agent_isolation='none': doğrulanacak süreç yalıtımı yok; tek kullanımlık VM/hesap "
                               "kullanmak sizin sorumluluğunuzdadır.")
-        ok = True
+        ok, fingerprint = True, security_fingerprint(config)
         for name, result in verify_isolation(config).items():
             _say(f"{name} {result['version']}")
             for check, passed in result["checks"].items():
@@ -307,7 +311,8 @@ def _dispatch(args: argparse.Namespace) -> int:
             if result["error"]:
                 _say(f"  hata: {result['error']}")
             if result["ok"]:
-                orch.shared.add_receipt("isolation", name, {"version": result["version"], "checks": result["checks"]})
+                orch.shared.add_receipt("isolation", name, fingerprint,
+                                        {"version": result["version"], "checks": result["checks"]})
             ok = ok and result["ok"]
         _say("\nModel çağrılmadı. Bu, kurulu CLI sürümlerinin araç sınırlarını ve oturum sürdürmesini yerel sahte API ile "
              "sınar; gerçek modelin ve gerçek hesabın davranışını kanıtlamaz (bkz. smoke).")

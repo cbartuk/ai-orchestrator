@@ -247,7 +247,9 @@ class Refused(Management):
         self.assertIn("revizyon", self.orch.run(self.run_id)["stop_reason"])
 
 
-class Release(TakeoverBase):
+class Gated(TakeoverBase):
+    """All gates are decided; ends at RELEASE_READY by default."""
+
     def setUp(self):
         super().setUp()
         # The gate sees the marker file; the task checks do not, so only final validation can fail.
@@ -255,6 +257,31 @@ class Release(TakeoverBase):
         self.config.verification.append(Command("lint", lint, 60))
         self.config.gate = gates("functional", "unit", lint=["lint"])
 
+    def not_ready(self, reason, status="BLOCKED", **kw):
+        result = self.go(**kw)
+        self.assertEqual(result["status"], status, result["stop_reason"])
+        self.assertFalse(result["release_ready"])
+        self.assertIn(reason, result["stop_reason"])
+        self.assertNotIn("next_level", self.ops())
+        return result
+
+    def finding(self, severity="high", **kw):
+        return {"id": "A1", "severity": severity, "category": "security", "file": "src/old.txt:1", "description": "hole", **kw}
+
+    def closed(self, resolution, refs=("unit",), quotes=(("src/old.txt", "fine"),), **kw):
+        return self.finding(resolution=resolution, reason="because", evidence_refs=list(refs),
+                            code_evidence=[{"path": p, "quote": q} for p, q in quotes], **kw)
+
+    def head(self):
+        return git(self.wt, "rev-parse", "HEAD")
+
+    def fixer(self, r):
+        """T3 repairs the place of the finding, every other task does its own work."""
+        write(r, "src/old.txt" if task_id(r) == "T3" else f"src/{task_id(r)}/a.txt", "repaired\n")
+        return done(task_id(r))
+
+
+class Release(Gated):
     def leave_todo(self):
         def worker(r):
             tid = task_id(r)
@@ -286,14 +313,6 @@ class Release(TakeoverBase):
                                            "acceptance", "next_level"])
         events = [e["event"] for e in self.store.events()]
         self.assertEqual(events.count("roadmap_complete"), 2)
-
-    def not_ready(self, reason, status="BLOCKED", **kw):
-        result = self.go(**kw)
-        self.assertEqual(result["status"], status, result["stop_reason"])
-        self.assertFalse(result["release_ready"])
-        self.assertIn(reason, result["stop_reason"])
-        self.assertNotIn("next_level", self.ops())
-        return result
 
     def test_model_accept_cannot_override_a_failed_gate(self):
         self.leave_todo()
@@ -327,28 +346,26 @@ class Release(TakeoverBase):
         self.assertIn("evidence_refs that exist", bad(lambda a: a["criteria"][0].update(evidence_refs=[])))
         self.assertIn("UNVERIFIED", bad(lambda a: a["criteria"][0].update(status="UNVERIFIED")))
 
-    def finding(self, severity="high", **kw):
-        return {"id": "A1", "severity": severity, "category": "security", "file": "src/old.txt", "description": "hole", **kw}
-
     def test_open_severe_finding_prevents_readiness(self):
         self.auditor = lambda r: {"summary": "a", "checked_areas": [], "findings": [
             self.finding(recommendation="close it")]}
         self.not_ready("without a resolution")  # ignoring it is an invalid answer
         self.orch.release(self.run_id)
-        self.accepter = lambda r: accept(r, findings=[self.finding(resolution="OPEN", reason="")])
+        self.accepter = lambda r: accept(r, findings=[self.closed("OPEN", (), ())])
         self.not_ready("açık high bulgu A1")
         self.orch.release(self.run_id)
-        self.accepter = lambda r: accept(r, findings=[self.finding(resolution="NOT_A_DEFECT", reason="unreachable")])
+        self.accepter = lambda r: accept(r, findings=[self.closed("NOT_A_DEFECT")])
         self.assertEqual(self.go()["status"], "RELEASE_READY")
 
     def test_open_finding_is_not_forgotten_in_the_next_cycle(self):
         audits = iter([[self.finding(recommendation="x")], []])
         self.auditor = lambda r: {"summary": "a", "checked_areas": [], "findings": next(audits)}
         self.accepter = sequence(
-            lambda r: accept(r, "CHANGES_REQUIRED", findings=[self.finding(resolution="OPEN", reason="")],
-                             decisions=[decision("D1", "ADD_TASK", [spec("T3")])]),
+            lambda r: accept(r, "CHANGES_REQUIRED", findings=[self.closed("OPEN", (), ())],
+                             decisions=[decision("D1", "ADD_TASK", [spec("T3", paths=["src/old.txt", "src/T3/**"])])]),
             lambda r: accept(r),
-            lambda r: accept(r, findings=[self.finding(id="C1-A1", resolution="RESOLVED", reason="T3")]))
+            lambda r: accept(r, findings=[self.closed("RESOLVED", ("unit", self.head()), (), id="C1-A1")]))
+        self.worker = self.fixer
         self.assertEqual(self.go()["status"], "RELEASE_READY")
         self.assertEqual(self.ops().count("acceptance"), 3)
         self.assertIn("C1-A1", self.state().op_feedback.get("acceptance", [""])[0] or self.codex.requests[-2].prompt)
@@ -447,3 +464,233 @@ class Release(TakeoverBase):
         status = self.orch.run(self.run_id)
         self.assertEqual((status["status"], status["release_ready"]), ("ROADMAP_COMPLETE", False))
         self.assertIn("DEĞERLENDİRİLMEDİ", status["stop_reason"])
+
+
+class Evidence(Gated):
+    """A severe finding is closed by facts the controller can check, never by an explanation."""
+
+    def setUp(self):
+        super().setUp()
+        self.worker = self.fixer
+
+    def audits(self, *batches):
+        items = iter(batches)
+        self.auditor = lambda r: {"summary": "a", "checked_areas": [], "findings": next(items)}
+
+    def repaired(self):
+        """A1 stands in src/old.txt, is left open in cycle 1 and repaired by T3; T4 changes something else."""
+        self.audits([self.finding(recommendation="x")], [])
+        tasks = [spec("T3", paths=["src/old.txt"]), spec("T4", deps=["T3"], paths=["src/T4/**"])]
+        self.accepter = sequence(
+            lambda r: accept(r, "CHANGES_REQUIRED", findings=[self.closed("OPEN", (), ())],
+                             decisions=[decision("D1", "ADD_TASK", tasks)]),
+            lambda r: accept(r, findings=[self.closed("RESOLVED", ("unit", self.commit("T3")), (), id="C1-A1")]))
+        status = self.go()
+        self.assertEqual(status["status"], "RELEASE_READY", status["stop_reason"])
+
+    def commit(self, tid):
+        return self.state().tasks[tid].commits[-1]
+
+    def judge(self, *findings, change=lambda st: None):
+        """What the controller says to an ACCEPT with these findings, on the finished run."""
+        runner = self.orch._runner(self.store, self.state(), self.config, {})
+        runner.load_approved_plan()
+        change(runner.state)
+        answer = {**runner.state.final.acceptance, "findings": list(findings)}
+        runner.state.final.acceptance = answer
+        return " | ".join(runner._readiness())
+
+    def test_resolved_needs_the_repair_and_a_passed_gate(self):
+        self.repaired()
+        fix, other, before = self.commit("T3"), self.commit("T4"), self.commit("T1")
+
+        def resolved(*refs, **kw):
+            return self.closed("RESOLVED", refs, (), id="C1-A1", **kw)
+        self.assertEqual(self.judge(resolved(fix[:12], "unit")), "")
+        for problem, finding in {
+                "must name a gate that passed": resolved(fix), "must name the commit that fixed it": resolved("unit"),
+                "do not exist": resolved(fix, "unit", "0123456789ab"), "made after the finding": resolved(before, "unit"),
+                "changes src/old.txt": resolved(other, "unit"),
+                "that passed on this commit": resolved(fix, "build"),       # declared inapplicable, never ran
+                "none of the named commits": resolved(other, "unit", file="src/T4/a.txt"),    # the record decides
+                "not a verbatim quote": {**resolved(fix, "unit"), "code_evidence": [
+                    {"path": "src/old.txt", "quote": "made up"}]}}.items():
+            with self.subTest(problem):
+                self.assertIn(problem, self.judge(finding))
+
+        def failed(st):
+            next(g for g in st.final.gates if g["id"] == "unit")["status"] = "FAIL"
+        self.assertIn("must name a gate that passed", self.judge(resolved(fix, "unit"), change=failed))
+
+    def test_reverted_repair_is_no_repair(self):
+        self.repaired()
+        (self.wt / "src/old.txt").write_text("fine\n")
+        git(self.wt, "commit", "-qam", "revert")
+
+        def moved(st):
+            st.head = st.final.head = self.head()
+        self.assertIn("same as when the finding was recorded", self.judge(
+            self.closed("RESOLVED", ("unit", self.commit("T3")), (), id="C1-A1"), change=moved))
+
+    def test_not_a_defect_needs_code_that_exists(self):
+        self.repaired()
+
+        def dismissed(*quotes, refs=("unit",)):
+            return self.closed("NOT_A_DEFECT", refs, quotes, id="C1-A1")
+        self.assertEqual(self.judge(dismissed(("src/old.txt", "repaired"))), "")
+        self.assertEqual(self.judge(dismissed(("./src/old.txt:1", " repaired\n"), ("README.md", "existing"))), "")
+        for problem, finding in {
+                "needs code_evidence": dismissed(), "must name a gate": dismissed(("src/old.txt", "repaired"), refs=()),
+                "must include src/old.txt": dismissed(("README.md", "existing"))}.items():
+            with self.subTest(problem):
+                self.assertIn(problem, self.judge(finding))
+        for path, quote in (("src/old.txt", "pair"), ("src/old.txt", "fine"), ("src/old.txt", ""), ("src/gone.txt", "repaired"),
+                            ("../repo/src/old.txt", "repaired"), ("/etc/passwd", "root"), ("ROADMAP.md", "- more"),
+                            (".", "repaired")):
+            with self.subTest(path, quote=quote):
+                self.assertIn("not a verbatim quote", self.judge(dismissed((path, quote))))
+
+    def test_findings_cannot_be_reworded_or_repeated(self):
+        self.repaired()
+        self.assertIn("açık high bulgu C1-A1: hole", self.judge(
+            self.closed("OPEN", (), (), id="C1-A1", severity="low", description="harmless")))
+        good = self.closed("RESOLVED", ("unit", self.commit("T3")), (), id="C1-A1")
+        self.assertIn("more than one resolution", self.judge(good, {**good, "resolution": "OPEN"}))
+        self.assertIn("without a resolution", self.judge())
+        self.assertIn("one existing repository path", self.judge(good, self.closed("OPEN", (), (), id="N1", file="many files")))
+
+    def test_explanations_alone_never_release(self):
+        for resolution in ("RESOLVED", "NOT_A_DEFECT"):
+            with self.subTest(resolution):
+                self.audits(*[[self.finding(recommendation="x")]] * 3)
+                self.accepter = lambda r: accept(r, findings=[self.closed(resolution, (), ())])
+                self.not_ready(f"A1: {resolution} is not proven")
+                self.assertIn("is not proven", self.codex.requests[-1].prompt)  # the architect was told why
+                self.orch.release(self.run_id)
+
+    def test_finding_of_the_current_commit_cannot_be_resolved(self):
+        self.audits([self.finding(recommendation="x")])
+        self.accepter = lambda r: accept(r, findings=[self.closed("RESOLVED", ("unit", self.head()), ())])
+        self.not_ready("made after the finding was recorded")
+
+    def test_finding_survives_an_invalid_answer_and_a_retry(self):
+        self.audits([self.finding(recommendation="x")], [], [])
+        self.accepter = lambda r: accept(r)
+        self.not_ready("without a resolution: ['A1']")
+        status = self.orch.run(self.run_id, retry_blocked=True)  # the second audit does not mention it any more
+        self.assertEqual(status["status"], "BLOCKED")
+        self.assertIn("without a resolution: ['C1-A1']", status["stop_reason"])
+        self.accepter = lambda r: accept(r, findings=[self.closed("NOT_A_DEFECT", id="C1-A1")])
+        self.assertEqual(self.orch.run(self.run_id, retry_blocked=True)["status"], "RELEASE_READY")
+        self.assertIn("kanıt: unit, src/old.txt", self.orch.report(self.run_id))
+
+    def test_audit_must_name_an_existing_place(self):
+        self.audits([self.finding(recommendation="x", file="somewhere")], [])
+        self.assertEqual(self.go()["status"], "RELEASE_READY")
+        self.assertEqual(self.ops().count("audit"), 2)
+        self.assertIn("one existing repository path", self.claude.requests[-1].prompt)
+
+
+class AfterRelease(Gated):
+    """RELEASE_READY speaks for one commit and the files of that moment."""
+
+    def setUp(self):
+        super().setUp()
+        (self.repo / ".gitignore").write_text("*.local\ndist/\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "ignore")
+        self.config.setup = [Command("conf", ["python3", "-c", "open('conf.local','w').write('original')"], 60)]
+
+    def finished(self):
+        status = self.go()
+        self.assertEqual(status["status"], "RELEASE_READY", status["stop_reason"])
+        self.calls = len(self.ops())
+
+    def invalid(self, *reasons):
+        status, report = self.orch.status(self.run_id), self.orch.report(self.run_id)
+        self.assertEqual((status["status"], status["release_ready"], status["roadmap_complete"]),
+                         ("HUMAN_REQUIRED", False, False))
+        for reason in reasons:
+            self.assertIn(reason, status["stop_reason"])
+        self.assertIn("HAZIR DEĞİL", report)
+        self.assertNotIn("`RELEASE_READY`)", report)
+        self.assertFalse(self.orch.list_runs()[0]["release_ready"])
+        return status
+
+    def valid(self):
+        status = self.orch.status(self.run_id)
+        self.assertEqual((status["status"], status["release_ready"]), ("RELEASE_READY", True), status["stop_reason"])
+
+    def test_new_changed_and_deleted_ignored_files(self):
+        self.finished()
+        conf = self.wt / "conf.local"
+        for change, undo, reason in (
+                (lambda: (self.wt / "src/evil.local").write_text("x"), lambda: (self.wt / "src/evil.local").unlink(),
+                 "src/evil.local (beklenmeyen"),
+                (lambda: conf.write_text("changed"), lambda: conf.write_text("original"), "conf.local (değiştirilmiş"),
+                (conf.unlink, lambda: conf.write_text("original"), "conf.local (silinmiş")):
+            with self.subTest(reason):
+                self.valid()
+                change()
+                self.assertIn("--retry-blocked", self.invalid(reason)["next_action"])
+                undo()
+        self.valid()
+        self.assertEqual(self.state().status, "RELEASE_READY")  # looking at it has changed nothing
+
+    def test_generated_output_may_change(self):
+        self.finished()
+        write(mock.Mock(cwd=self.wt), "dist/out.js")
+        self.valid()
+
+    def test_resume_refuses_until_undone_and_spends_nothing(self):
+        self.finished()
+        extra = self.wt / "extra.local"
+        extra.write_text("x")
+        for _ in range(2):
+            status = self.orch.run(self.run_id)
+            self.assertEqual((status["status"], status["release_ready"]), ("HUMAN_REQUIRED", False))
+            self.assertIn("extra.local", status["stop_reason"])
+        self.assertTrue(extra.exists())
+        extra.unlink()
+        self.assertEqual(self.orch.run(self.run_id)["status"], "RELEASE_READY")
+        self.assertEqual(len(self.ops()), self.calls)
+        self.valid()
+
+    def test_retry_validates_everything_again(self):
+        self.finished()
+        (self.wt / "conf.local").unlink()
+        (self.wt / "extra.local").write_text("x")
+        status = self.orch.run(self.run_id, retry_blocked=True)
+        self.assertEqual(status["status"], "RELEASE_READY", status["stop_reason"])
+        self.assertEqual(self.ops()[self.calls:], ["audit", "acceptance"])
+        self.assertEqual(((self.wt / "conf.local").read_text(), (self.wt / "extra.local").exists()), ("original", False))
+        self.assertTrue(list(self.store.quarantine.rglob("extra.local")))
+        self.valid()
+
+    def test_other_broken_foundations(self):
+        self.finished()
+        git(self.wt, "checkout", "-q", "--detach")
+        self.invalid("dalında değil")
+        git(self.wt, "checkout", "-q", self.state().branch)
+        self.valid()
+        plan_file = self.store.plan_file
+        text = plan_file.read_text()
+        plan_file.chmod(0o600)
+        plan_file.write_text(text.replace('"allow_remote_push": false', '"allow_remote_push": true'))
+        self.invalid("denetlenemedi", "Onaylanan plan değişmiş")
+        plan_file.write_text(text)
+        self.valid()
+        link = (self.wt / ".git").read_text()
+        (self.wt / ".git").write_text("gitdir: /nonexistent\n")
+        self.invalid("denetlenemedi")  # what cannot be checked is not valid
+        (self.wt / ".git").write_text(link)
+        self.edit_state(lambda st: st.final.acceptance["criteria"][0].update(evidence_refs=["made-up"]))
+        self.invalid("evidence_refs that exist")
+
+    def test_roadmap_completion_without_gates_is_checked_too(self):
+        self.config.gate = []
+        status = self.make_plan()
+        self.orch.approve(self.run_id, status["plan_hash"], "tester")
+        self.assertEqual(self.orch.run(self.run_id)["status"], "ROADMAP_COMPLETE")
+        (self.wt / "extra.local").write_text("x")
+        self.assertEqual(self.orch.status(self.run_id)["status"], "HUMAN_REQUIRED")

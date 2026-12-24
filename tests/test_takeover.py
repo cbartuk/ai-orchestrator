@@ -4,8 +4,10 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
@@ -14,9 +16,9 @@ from orchestrator.adapters.base import AgentRequest, Isolation
 from orchestrator.adapters.claude import ClaudeAdapter
 from orchestrator.adapters.codex import CodexAdapter
 from orchestrator.adapters.fake import FakeAdapter
-from orchestrator.controller import missing_evidence, preflight
+from orchestrator.controller import missing_evidence, preflight, security_fingerprint
 from orchestrator.errors import ApprovalError, ConfigError, LockError, StateError
-from orchestrator.policy import Config
+from orchestrator.policy import Command, Config
 from orchestrator.process import is_running, process_identity, run_process
 from orchestrator.schema import load_schema
 from orchestrator.shared import Shared
@@ -320,26 +322,90 @@ class Ownership(TakeoverBase):
 
 class Gating(TakeoverBase):
     def test_unattended_needs_evidence_for_these_versions(self):
+        real = Config(codex_bin="python3", claude_bin="python3")
         versions, shared = {"codex": "c 1", "claude": "k 1"}, Shared(self.tmp / "state")
         self.take()
         state = self.state()
 
-        def missing(supervised, config=Config()):
+        def missing(supervised, config=real):
             return missing_evidence(config, versions, shared, state, supervised)
         self.assertEqual(len(missing(True)), 2)
         self.assertEqual(len(missing(False)), 6)
         for name in versions:
-            shared.add_receipt("isolation", name, {"version": versions[name]})
+            shared.add_receipt("isolation", name, security_fingerprint(real), {"version": versions[name]})
         self.assertEqual(missing(True), [])
         for name in versions:
-            shared.add_receipt("smoke", name, {"version": versions[name]})
+            shared.add_receipt("smoke", name, security_fingerprint(real), {"version": versions[name]})
         self.assertEqual(len(missing(False)), 2)  # the imported conversations have never really been resumed
         for session in state.sessions.values():
             session.verified_at = iso(utcnow())
         self.assertEqual(missing(False), [])
         versions["codex"] = "c 2"  # an update invalidates the evidence
         self.assertEqual(len(missing(False)), 2)
-        self.assertEqual(len(missing(True, Config(agent_isolation="none", allow_unsandboxed=True))), 0)
+        self.assertEqual(missing(True, replace(real, agent_isolation="none", allow_unsandboxed=True)), [])
+
+
+class Fingerprint(unittest.TestCase):
+    """Evidence is only valid for the security configuration it was collected with."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="orch-test-")
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name).resolve()
+        for name in ("one", "two"):
+            (self.tmp / name).mkdir()
+        self.config = Config(codex_bin="python3", claude_bin="python3", readonly_paths=[str(self.tmp / "one")],
+                             verification=[Command("t", ["true"])], profile=[Command("p", ["ls", "{f}"], params={"f": "path"})])
+        self.value = security_fingerprint(self.config)
+
+    def test_every_security_setting_counts(self):
+        two = str(self.tmp / "two")
+        for change in (dict(agent_isolation="none"), dict(sandbox_mode="none"), dict(allow_unsandboxed=True),
+                       dict(readonly_paths=[]), dict(readonly_paths=[two]), dict(agent_readonly_paths=[two]),
+                       dict(env_passthrough=["X"]), dict(protected_paths=["a"]), dict(allowed_paths=["src/**"]),
+                       dict(allowed_generated=[]), dict(allow_dependency_changes=True), dict(allow_unlocked_install=True),
+                       dict(allowed_registries=["https://r"]), dict(worktree_root=two), dict(command_memory_mb=1),
+                       dict(codex_ignore_user_config=False), dict(claude_bin="git"), dict(codex_bin="git"),
+                       dict(verification=[Command("t", ["false"])]), dict(setup=[Command("s", ["true"], network=True)]),
+                       dict(profile=[]), dict(profile=[Command("p", ["ls", "{f}"], params={"f": "name"})]),
+                       dict(profile=[Command("p", ["ls", "{f}"], params={"f": "path"}, writes=["src/**"])])):
+            with self.subTest(change):
+                self.assertNotEqual(security_fingerprint(replace(self.config, **change)), self.value)
+
+    def test_unrelated_settings_and_order_do_not(self):
+        both = [str(self.tmp / "one"), str(self.tmp / "two")]
+        self.assertEqual(security_fingerprint(replace(
+            self.config, worker_timeout_seconds=5, product_acceptance=["x"], propose_next_level=False, codex_model="m",
+            verification=[Command("t", ["true"], 5, description="d", always=True)])), self.value)
+        self.assertEqual(security_fingerprint(replace(self.config, readonly_paths=both)),
+                         security_fingerprint(replace(self.config, readonly_paths=both[::-1])))
+
+    def test_effective_targets_and_flags_count(self):
+        link = self.tmp / "link"
+        link.symlink_to(self.tmp / "one")
+        config = replace(self.config, readonly_paths=[str(link)])
+        before = security_fingerprint(config)
+        link.unlink()
+        link.symlink_to(self.tmp / "two")
+        self.assertNotEqual(security_fingerprint(config), before)
+        with mock.patch.dict(os.environ, CLAUDE_CONFIG_DIR=str(self.tmp / "two")):
+            self.assertNotEqual(security_fingerprint(self.config), self.value)
+        with mock.patch("orchestrator.adapters.claude.DENIED_TOOLS", ["WebFetch"]):
+            self.assertNotEqual(security_fingerprint(self.config), self.value)
+        self.assertEqual(security_fingerprint(self.config), self.value)
+
+    def test_changed_configuration_invalidates_both_receipts(self):
+        versions, shared = {"codex": "c 1", "claude": "k 1"}, Shared(self.tmp / "state")
+        for name, version in versions.items():
+            for kind in ("isolation", "smoke"):
+                shared.add_receipt(kind, name, self.value, {"version": version})
+        self.assertEqual(missing_evidence(self.config, versions, shared, None, False), [])
+        changed = replace(self.config, agent_readonly_paths=[str(self.tmp / "two")])
+        self.assertEqual(len(missing_evidence(changed, versions, shared, None, False)), 4)
+        self.assertEqual(missing_evidence(self.config, versions, shared, None, False), [])  # undone: valid again
+        for path in shared.dir.glob("receipt-*"):  # and a copied or older record without the value does not count
+            path.write_text(json.dumps({"version": "c 1"}))
+        self.assertEqual(len(missing_evidence(self.config, versions, shared, None, False)), 4)
 
 
 class Crash(BaseException):

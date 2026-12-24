@@ -80,11 +80,13 @@ class Shared:
     def probe_lock(self, account: str) -> RunLock:
         return self.lock("probe", account, "Bu hesabın kotasını şu anda başka bir çalışma yokluyor.")
 
-    # --- evidence that this machine and these CLI versions were checked ----------------------
+    # --- evidence that this CLI version was checked with this security configuration ----------
 
-    def receipt(self, kind: str, provider: str) -> dict | None:
-        return self._read(self._file(f"receipt-{kind}", provider, "json"))
+    def receipt(self, kind: str, provider: str, fingerprint: str) -> dict | None:
+        found = self._read(self._file(f"receipt-{kind}", f"{provider}:{fingerprint}", "json"))
+        return found if found and found.get("fingerprint") == fingerprint else None
 
-    def add_receipt(self, kind: str, provider: str, data: dict) -> None:
-        atomic_write(self._file(f"receipt-{kind}", provider, "json"),
-                     json.dumps({**data, "provider": provider, "at": iso(utcnow())}, indent=1, ensure_ascii=False))
+    def add_receipt(self, kind: str, provider: str, fingerprint: str, data: dict) -> None:
+        atomic_write(self._file(f"receipt-{kind}", f"{provider}:{fingerprint}", "json"), json.dumps(
+            {**data, "provider": provider, "fingerprint": fingerprint, "at": iso(utcnow())}, indent=1,
+            ensure_ascii=False))

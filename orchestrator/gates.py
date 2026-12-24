@@ -6,6 +6,7 @@ override a failed or missing check, an open obligation or stale evidence.
 from __future__ import annotations
 
 import re
+from pathlib import PurePosixPath
 
 from .gitops import Git
 from .policy import Config, is_safe_relative
@@ -91,6 +92,106 @@ def criteria(plan: dict, config: Config) -> dict[str, str]:
     return out
 
 
+# --- findings -----------------------------------------------------------------------------
+
+def finding_path(name: str) -> str:
+    """The path of a finding without a line number."""
+    return re.sub(r"(:\d+(-\d+)?)+$", "", name.strip()).removeprefix("./").rstrip("/")
+
+
+def _exists(git: Git, commit: str, path: str) -> bool:
+    return is_safe_relative(path) and bool(PurePosixPath(path).parts) and git.exists(commit, path)
+
+
+def misplaced(findings: list[dict], git: Git, commit: str) -> list[str]:
+    """A severe finding must name one existing path, otherwise no later evidence could be tied to it."""
+    return [f"finding {f['id']}: file must be one existing repository path, not {f['file']!r}" for f in findings
+            if f["severity"] in SEVERE and not _exists(git, commit, finding_path(f["file"]))]
+
+
+def recorded(st: RunState) -> dict[str, dict]:
+    """Severe findings on the controller's record: this cycle's audit and what earlier cycles left open."""
+    audit = [{**f, "found_head": st.final.head} for f in (st.final.audit or {}).get("findings", [])]
+    return {f["id"]: f for f in [*audit, *st.final.carried] if f["severity"] in SEVERE}
+
+
+def judged(answer: dict, st: RunState) -> list[dict]:
+    """The answer's findings, but severity, place and time come from the record: they cannot be reworded away."""
+    known, out = recorded(st), []
+    for f in answer["findings"]:
+        if old := known.get(f["id"]):
+            severity = "critical" if "critical" in (f["severity"], old["severity"]) else old["severity"]
+            f = {**f, **{k: old[k] for k in ("category", "file", "description")}, "severity": severity}
+        out.append({**f, "found_head": (old or {}).get("found_head") or st.baseline_commit})
+    return out
+
+
+def keep_open(findings: list[dict], st: RunState) -> list[dict]:
+    """Record of these findings for the next cycle, under ids that stay unique."""
+    known, used, out = recorded(st), {c["id"] for c in st.final.carried}, []
+    kept = set(used)
+    for f in findings:
+        fid, n = f["id"], 1
+        while f["id"] not in kept and (n == 1 or fid in used):
+            fid, n = f"C{st.final.cycle}{'' if n == 1 else f'.{n}'}-{f['id']}"[:64], n + 1
+        used.add(fid)
+        out.append({**{k: f[k] for k in ("severity", "category", "file", "description")}, "id": fid,
+                    "found_head": known.get(f["id"], {}).get("found_head") or st.final.head})
+    return out
+
+
+def carry_over(st: RunState) -> list[dict]:
+    """What the next cycle must still answer: everything on record that no valid answer has closed. The record
+    of the current cycle itself stays as it is, because readiness is checked against it again."""
+    answer = st.final.acceptance
+    if answer is None or answer["verdict"] == "INVALID":
+        return keep_open(list(recorded(st).values()), st)
+    return keep_open([f for f in judged(answer, st) if f["severity"] in SEVERE and f["resolution"] == "OPEN"], st)
+
+
+def _quoted(git: Git, commit: str, path: str, quote: str) -> bool:
+    """The quote consists of whole consecutive lines of this file and is long enough to mean something."""
+    if not _exists(git, commit, path):
+        return False
+    lines = [line.strip() for line in quote.strip().splitlines()]
+    source = [line.strip() for line in git.read(commit, path).strip().splitlines()]
+    if not lines or sum(c.isalnum() for c in quote) < 8 and lines != source:
+        return False
+    return any(source[n:n + len(lines)] == lines for n in range(len(source) - len(lines) + 1))
+
+
+def _within(paths: list[str], place: str) -> bool:
+    return any(p == place or p.startswith(place + "/") for p in paths)
+
+
+def _unproven(f: dict, st: RunState, git: Git, passed: set[str], commits: set[str]) -> list[str]:
+    """Why the evidence does not support closing this severe finding. Prose alone never does."""
+    out, refs, place = [], f.get("evidence_refs", []), finding_path(f["file"])
+    named = {c for c in commits if any(len(r) >= 7 and c.startswith(r) for r in refs)}
+    if wrong := [r for r in refs if r not in passed and not any(len(r) >= 7 and c.startswith(r) for c in commits)
+                 and not _exists(git, st.head, r)]:
+        out.append(f"evidence_refs do not exist: {wrong}")
+    if not passed & set(refs):
+        out.append("evidence_refs must name a gate that passed on this commit")
+    quotes = [(finding_path(e["path"]), e["quote"]) for e in f.get("code_evidence", [])]
+    if wrong := [path for path, quote in quotes if not _quoted(git, st.head, path, quote)]:
+        out.append(f"code_evidence is not a verbatim quote of whole lines at {st.head[:12]}: {wrong}")
+    if f["resolution"] == "RESOLVED":
+        fixes = [c for c in git.rev_list(f["found_head"], st.head) if c in named]
+        if not fixes:
+            out.append("evidence_refs must name the commit that fixed it, made after the finding was recorded at "
+                       f"{f['found_head'][:12]}")
+        elif not any(_within(git.changed_paths(git.parent(c), c), place) for c in fixes):
+            out.append(f"none of the named commits changes {place}")
+        elif not _within(git.changed_paths(f["found_head"], st.head), place):
+            out.append(f"{place} is the same as when the finding was recorded")
+    elif not quotes:
+        out.append("NOT_A_DEFECT needs code_evidence that disproves the finding")
+    elif _exists(git, st.head, place) and not _within([path for path, _ in quotes], place):
+        out.append(f"code_evidence must include {place}, where the finding was reported")
+    return [f"finding {f['id']}: {f['resolution']} is not proven: {problem}" for problem in out]
+
+
 def acceptance_problems(answer: dict, plan: dict, st: RunState, config: Config, git: Git) -> list[str]:
     """Formal defects of an acceptance answer: missing criteria or evidence that does not exist."""
     out = []
@@ -110,12 +211,17 @@ def acceptance_problems(answer: dict, plan: dict, st: RunState, config: Config, 
         if not item["evidence"].strip() or not good or len(good) != len(item["evidence_refs"]):
             out.append(f"{item['id']}: MET needs evidence_refs that exist: passed gate ids, commits of this branch "
                        "or repository paths")
-    audit = {f["id"] for f in [*(st.final.audit or {}).get("findings", []), *st.final.carried]
-             if f["severity"] in SEVERE}
-    if silent := sorted(audit - {f["id"] for f in answer["findings"]}):
+    known, ids = recorded(st), [f["id"] for f in answer["findings"]]
+    if twice := sorted({i for i in ids if ids.count(i) > 1}):
+        out.append(f"findings with more than one resolution: {twice}")
+    if silent := sorted(set(known) - set(ids)):
         out.append(f"critical/high audit findings without a resolution: {silent}")
     out += [f"finding {f['id']}: {f['resolution']} needs a reason" for f in answer["findings"]
             if f["resolution"] != "OPEN" and not f["reason"].strip()]
+    out += misplaced([f for f in answer["findings"] if f["id"] not in known], git, st.head)
+    for f in judged(answer, st):
+        if f["severity"] in SEVERE and f["resolution"] != "OPEN":
+            out += _unproven(f, st, git, passed, commits)
     return out
 
 
@@ -135,7 +241,7 @@ def readiness_problems(plan: dict, st: RunState, config: Config, git: Git, unexp
     if st.partial or git.head() != st.head or git.is_dirty():
         out.append("worktree'de incelenmemiş değişiklik var")
     if unexplained:
-        out.append(f"açıklanamayan ignore edilen dosyalar: {unexplained[:10]}")
+        out.append(f"beklenmeyen ignore edilen dosyalar: {', '.join(unexplained[:10])}")
     if final.audit is None:
         out.append("kalite taraması yapılmadı")
     answer = final.acceptance
@@ -145,6 +251,6 @@ def readiness_problems(plan: dict, st: RunState, config: Config, git: Git, unexp
     else:
         out += acceptance_problems(answer, plan, st, config, git)
         out += [f"ölçüt {c['id']}: {c['status']}" for c in answer["criteria"] if c["status"] != "MET"]
-        out += [f"açık {f['severity']} bulgu {f['id']}: {f['description'][:160]}" for f in answer["findings"]
+        out += [f"açık {f['severity']} bulgu {f['id']}: {f['description'][:160]}" for f in judged(answer, st)
                 if f["severity"] in SEVERE and f["resolution"] == "OPEN"]
     return out

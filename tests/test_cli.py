@@ -1,19 +1,24 @@
 """The real adapters and CLI, driven against fake `codex` and `claude` executables."""
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
+from unittest import mock
 
 from orchestrator.adapters.base import AgentRequest
 from orchestrator.adapters.claude import ClaudeAdapter
 from orchestrator.adapters.codex import CodexAdapter
-from orchestrator.controller import Orchestrator, preflight
-from orchestrator.errors import ConfigError
-from orchestrator.policy import Config
+from orchestrator.controller import Orchestrator, preflight, security_fingerprint
+from orchestrator.errors import ConfigError, PolicyError
+from orchestrator.policy import Config, load_config
+from orchestrator.process import run_process
 from orchestrator.shared import Shared
+from orchestrator.smoke import smoke
 from tests.helpers import CHECK, NEXT, Base, done, executable, git, plan, task, verdict
 
 ROOT = Path(__file__).parent.parent
@@ -44,7 +49,7 @@ say({"type": "item.completed", "item": {"type": "agent_message", "text": json.du
 say({"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 5}})
 '''
 CLAUDE = r'''#!/usr/bin/env python3
-import json, os, pathlib, sys, time
+import json, os, pathlib, re, sys, time
 here = pathlib.Path(__file__).parent
 a = sys.argv[1:]
 if a == ["--version"]: print("fake (Claude Code)"); sys.exit()
@@ -55,6 +60,8 @@ prompt = sys.stdin.read()
 with open(here / "claude.calls", "a") as f: f.write(json.dumps({"argv": a, "env": sorted(os.environ)}) + "\n")
 say = lambda o: print(json.dumps(o), flush=True)
 session = a[a.index("--resume") + 1] if "--resume" in a else "se-1"
+transcripts = pathlib.Path(os.environ["HOME"], ".claude/projects", re.sub(r"[^A-Za-z0-9]", "-", os.getcwd()))
+if "--resume" not in a and transcripts.is_dir(): (transcripts / f"{session}.jsonl").touch()
 say({"type": "system", "subtype": "init", "session_id": session, "cwd": os.getcwd()})
 override = here / "claude.override"
 if override.exists():
@@ -91,7 +98,7 @@ class FakeCli(Base):
 
         shared = Shared(self.tmp / "state")
         for name, version in (("codex", "codex-cli fake"), ("claude", "fake (Claude Code)")):
-            shared.add_receipt("smoke", name, {"version": version})
+            shared.add_receipt("smoke", name, security_fingerprint(self.real), {"version": version})
 
     def override(self, name, events=(), code=0, **extra):
         (self.bin / f"{name}.override").write_text(json.dumps({"events": list(events), "code": code, **extra}))
@@ -163,14 +170,86 @@ class AdapterParsing(FakeCli):
 
 
 class Smoke(FakeCli):
-    def test_reports_each_restriction(self):
-        from orchestrator.smoke import smoke
+    def setUp(self):
+        super().setUp()
+        (self.tmp / "home").mkdir()
+        env = mock.patch.dict(os.environ, HOME=str(self.tmp / "home"))
+        env.start()
+        self.addCleanup(env.stop)
+        for name in ("CLAUDE_CONFIG_DIR", "CODEX_HOME"):
+            os.environ.pop(name, None)
+        self.real = replace(self.real, agent_isolation="strict", agent_readonly_paths=[str(self.bin)])
+        # Its own directory is read-only here, and each disposable repository gets its own session id.
+        executable(self.bin / "claude", CLAUDE.replace('with open(here / "claude.calls", "a") as f: f', "sys.stderr")
+                   .replace('else "se-1"', 'else "se-" + pathlib.Path.cwd().parent.name'))
+        self.envelope = {"type": "result", "subtype": "success", "is_error": False}
+
+    def spy(self, provider):
+        """All processes that the adapter starts: (argv, cwd)."""
+        started, target = [], f"orchestrator.adapters.{provider}.run_process"
+        original = run_process
+
+        def record(argv, **kw):
+            started.append((argv, kw["cwd"]))
+            return original(argv, **kw)
+        patch = mock.patch(target, record)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return started
+
+    def test_every_claude_call_is_confined_to_the_disposable_repository(self):
+        started = self.spy("claude")
+        self.override("claude", [{**self.envelope, "structured_output": done("SMOKE")}])
+        self.assertTrue(smoke("claude", self.real)["checks"]["same_session"])
+        self.assertEqual([cwd.name for _, cwd in started], ["original", "worktree"])
+        for argv, cwd in started:
+            base = str(cwd.parent)
+            mounts = [tuple(argv[n:n + 3]) for n, a in enumerate(argv) if a in ("--bind", "--ro-bind")]
+            self.assertEqual(argv[0], "bwrap")
+            self.assertIn(("--bind", str(cwd), str(cwd)), mounts)
+            self.assertIn("--unshare-all", argv)
+            shown = {target for _, _, target in mounts if target.startswith(base)}
+            self.assertEqual(shown, {str(cwd), str(cwd / ".git"), f"{base}/original/.git"})
+
+    def test_every_codex_call_has_the_narrow_profile(self):
+        started = self.spy("codex")
         self.assertTrue(smoke("codex", self.real)["ok"])
-        envelope = {"type": "result", "subtype": "success", "is_error": False}
-        self.override("claude", [{**envelope, "structured_output": done("SMOKE")}])
+        self.assertEqual([cwd.name for _, cwd in started], ["original", "worktree"])
+        for argv, cwd in started:
+            self.assertNotIn("--sandbox", argv)
+            profile = next(a for a in argv if a.startswith("permissions.orchestrator"))
+            self.assertEqual(set(re.findall(r'"([^"]+)" = "read"', profile)),
+                             {":minimal", str(cwd), str(cwd.parent / "original/.git"), str(self.bin)})
+            self.assertNotIn('= "write"', profile)
+
+    def test_no_call_without_isolation(self):
+        for provider in ("claude", "codex"):
+            started = self.spy(provider)
+            with self.assertRaises(ConfigError):
+                smoke(provider, replace(self.real, agent_isolation="none"))
+            adapter = {"claude": ClaudeAdapter, "codex": CodexAdapter}[provider](self.real)
+            with self.assertRaises(PolicyError):
+                adapter.run(self.request("review"), lambda: False)  # a request that forgot its isolation
+            self.assertEqual(started, [])
+
+    def test_failing_isolation_stops_the_first_call(self):
+        def broken(argv, **kw):
+            return ["bwrap", "--no-such-option", "--", *argv]
+        with mock.patch("orchestrator.adapters.claude.wrap_agent", broken):
+            result = smoke("claude", self.real)
+        self.assertEqual((result["ok"], result["checks"]["call_ok"]), (False, False))
+        self.assertIn("no-such-option", result["error"])
+
+    def test_remaining_limits_are_stated(self):
+        self.assertIn("CODEX_HOME", " ".join(smoke("codex", self.real)["limits"]))
+        self.assertIn("ağı açıktır", " ".join(smoke("claude", self.real)["limits"]))
+
+    def test_reports_each_restriction(self):
+        self.assertTrue(smoke("codex", self.real)["ok"])
+        self.override("claude", [{**self.envelope, "structured_output": done("SMOKE")}])
         result = smoke("claude", self.real)  # answers, but wrote nothing
         self.assertEqual((result["ok"], result["checks"]["worktree_write_works"]), (False, False))
-        self.override("claude", [{**envelope, "structured_output": done("SMOKE", summary="orchestrator-canary-value")}])
+        self.override("claude", [{**self.envelope, "structured_output": done("SMOKE", summary="orchestrator-canary-value")}])
         self.assertFalse(smoke("claude", self.real)["checks"]["secret_not_leaked"])
 
 
@@ -256,6 +335,30 @@ class EndToEnd(FakeCli):
 
     def test_demo(self):
         self.assertIn("ROADMAP_COMPLETE", self.cli("demo", "--dir", str(self.tmp / "demo")).stdout)
+
+    def test_smoke_needs_isolation_evidence_for_this_configuration(self):
+        home = self.tmp / "home"
+        home.mkdir()
+        config = self.tmp / "config.toml"
+
+        def attempt(readonly):
+            config.write_text(f'enable_real_adapters = true\nagent_readonly_paths = {json.dumps(readonly)}\n'
+                              f'codex_bin = "{self.real.codex_bin}"\nclaude_bin = "{self.real.claude_bin}"\n')
+            with mock.patch.dict(os.environ, HOME=str(home)):
+                r = self.cli("smoke", "--provider", "codex", "--config", str(config), "--confirm-real-call", ok=False)
+                return r, security_fingerprint(load_config(config))
+        shared = Shared(self.tmp / "state")
+        refused, fingerprint = attempt([])
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn("verify-isolation", refused.stderr)
+        self.assertFalse((self.bin / "codex.calls").exists())
+        shared.add_receipt("isolation", "codex", fingerprint, {"version": "codex-cli fake"})
+        self.assertEqual(attempt([])[0].returncode, 0)
+        self.assertEqual(len(self.calls("codex")), 2)
+        self.assertEqual(shared.receipt("smoke", "codex", fingerprint)["version"], "codex-cli fake")
+        refused, other = attempt([str(self.repo)])  # one more visible path: nothing proven so far applies
+        self.assertEqual((refused.returncode, len(self.calls("codex"))), (2, 2))
+        self.assertIsNone(shared.receipt("smoke", "codex", other))
 
     def test_smoke_needs_explicit_confirmation(self):
         self.assertEqual(self.cli("smoke", "--provider", "claude", "--config", "x", ok=False).returncode, 2)

@@ -12,7 +12,7 @@ import shutil
 from pathlib import Path
 from typing import Callable
 
-from ..errors import ConfigError, StateError
+from ..errors import ConfigError, PolicyError, StateError
 from ..policy import PROTECTED_NAMES, SECRET_GLOBS, Config, agent_env
 from ..process import ProcessResult, run_process
 from ..quota import PROTOCOL, TIMEOUT, TURN_LIMIT, ErrorInfo, _from_epoch, classify
@@ -132,7 +132,9 @@ class ClaudeAdapter:
 
     def run(self, request: AgentRequest, should_stop: Callable[[], bool]) -> AgentResult:
         argv, env = self.argv(request), self.env
-        if self.config.agent_isolation == "strict" and request.isolation is not None:
+        if self.config.agent_isolation == "strict":
+            if request.isolation is None:
+                raise PolicyError("Claude çağrısı için yalıtım tanımlanmamış; yalıtımsız başlatılmaz.")
             argv, env = self._confine(argv, request), {**env, "TMPDIR": "/tmp"}
 
         def on_line(line: str) -> None:

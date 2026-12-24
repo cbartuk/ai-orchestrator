@@ -51,8 +51,9 @@ claude_model = ""
 worktree_root = ""                    # boş = ~/.local/share/ai-orchestrator/worktrees
 
 # --- Yalıtım. "none" yalnızca tek kullanımlık VM/hesapta ve allow_unsandboxed=true ile kabul edilir ---
-agent_isolation = "strict"            # model süreçleri asıl depoyu ve ana dizini göremez
-agent_readonly_paths = []             # modelin ayrıca okuyabileceği yollar
+# Bu bölümdeki veya komutlardaki bir değişiklik verify-isolation ve smoke kayıtlarını geçersiz kılar.
+agent_isolation = "strict"            # model süreçleri asıl depoyu ve ana dizini göremez; "none" gözetimsiz çalışamaz
+agent_readonly_paths = []             # modelin ayrıca okuyabileceği (yazamayacağı) yollar
 sandbox_mode = "bwrap"                # test/kurulum komutları
 allow_unsandboxed = false
 readonly_paths = []                   # ev dizini gizlidir; araçlar oradaysa salt okunur açın, örn. ["~/.nvm"]

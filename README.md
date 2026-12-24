@@ -43,8 +43,11 @@ python3 -m orchestrator verify-isolation # kurulu CLI'ların yalıtımı ve otur
 Testler daha çabuk bitsin diye modüller ayrı terminallerde aynı anda çalıştırılabilir: `tests.test_units`,
 `tests.test_runner`, `tests.test_cli`, `tests.test_takeover`, `tests.test_management`, `tests.test_boundaries`.
 
-`verify-isolation` sonucu CLI sürümüyle birlikte kaydedilir. `agent_isolation = "strict"` iken bu kayıt olmadan
-gerçek çalışma başlamaz; CLI güncellenince yeniden gerekir.
+`verify-isolation` ve `smoke` kayıtları, CLI sürümüne ve **güvenlikle ilgili etkin yapılandırmanın parmak izine**
+bağlıdır: izinler, erişilebilir yollar ve gerçek hedefleri, sandbox politikası, komut profilleri, CLI'ların konumu ve
+denetleyicinin ürettiği izin parametreleri. Bunlardan biri değişince eski kayıt geçersiz sayılır ve komutlar yeniden
+gerekir. Süre, deneme sayısı, model adı ve ürün ölçütü gibi ayarlar parmak izini etkilemez. `agent_isolation = "strict"`
+iken geçerli `verify-isolation` kaydı olmadan gerçek çalışma ve duman testi başlamaz.
 
 ## 2. Hesap ve ücret ayarları
 
@@ -86,13 +89,17 @@ python3 -m orchestrator verify-isolation --config ~/.config/ai-orchestrator/proj
 
 Geçici bir depoda, geçici bir oturumla çalışır; projelerinize ve oturumlarınıza dokunmaz. **Her komut iki gerçek çağrı
 yapar:** oturumu bir dizinde açar, worktree'den sürdürür; belleğin, kimliğin ve izin sınırlarının korunduğuna bakar.
+İlk çağrı dahil ikisi de yalnızca bu geçici depoyu gören yalıtımla başlar. Önce aynı yapılandırmayla
+`verify-isolation` geçmiş olmalıdır; `agent_isolation = "none"` ile veya yalıtım kurulamazsa çağrı yapılmadan durur.
 
 ```bash
 python3 -m orchestrator smoke --provider claude --config ~/.config/ai-orchestrator/projem.toml --confirm-real-call
 python3 -m orchestrator smoke --provider codex --config ~/.config/ai-orchestrator/projem.toml --confirm-real-call
 ```
 
-İkisi de geçmeden `--max-tasks` sınırı olmayan (gözetimsiz) çalışma reddedilir.
+İkisi de geçmeden `--max-tasks` sınırı olmayan (gözetimsiz) çalışma reddedilir. Yalıtımın kapsamadığı noktalar sonuçta
+`limits` alanında ve aşağıdaki "Güvenlik modeli ve sınırları" bölümünde yazar. Deneme oturumu, sağlayıcının oturum
+listesinde kalır.
 
 ## 5. Mevcut oturumları devralma
 
@@ -225,6 +232,15 @@ git -C ~/projects/my-project worktree remove ~/.local/share/ai-orchestrator/work
 | `ROADMAP_COMPLETE` | Bütün görevler doğrulandı ve incelendi. **Yayın kapıları geçti demek değildir** |
 | `RELEASE_READY` | Ayrıca bütün zorunlu kapılar son commit'te geçti ve Codex her ölçütü kanıtla kabul etti. Dağıtım izni değildir |
 
+Kritik ve yüksek bulgular açıklamayla kapatılamaz; denetleyici kanıtı kendisi denetler. `RESOLVED` için bulgudan sonra
+atılmış, bulgunun dosyasını değiştiren bir commit ve son commit'te geçen bir kapı; `NOT_A_DEFECT` için geçen bir kapı ve
+bulgunun dosyasından birebir kod alıntısı gerekir. Denetleyici alıntının var olduğunu kanıtlar, yorumunun doğruluğunu
+kanıtlayamaz: kapatılan bulgular kanıtlarıyla raporda listelenir, birleştirmeden önce bakın.
+
+`status`, `list` ve `report` tamamlanmış bir çalışmayı her seferinde yeniden denetler. Yeni commit, commit edilmemiş veya
+Git'in yok saydığı beklenmeyen/değişmiş/silinmiş dosya, başka dal ya da değişmiş onay kaydı varsa eski sonuç geçerli
+gösterilmez. İzin verilen üretilmiş dizinlerin (`allowed_generated`, örn. `node_modules`) içeriği izlenmez.
+
 Sonraki seviye önerisi `NEXT_LEVEL.md` dosyasına yazılır ve yeni onay olmadan uygulanmaz:
 
 ```bash
@@ -273,9 +289,14 @@ aynı konumu kullanmalıdır**. V2 çalışmaları ilk yazmada yükseltilir, esk
 - Test ve kurulum komutları `bwrap` içinde çalışır: sistem ve Git verisi salt okunur, `/home`, `/run`, `/tmp` gizli, ağ
   kapalı (`[[setup]] network = true` hariç). Her çalıştırmadan önce yalıtım sınanır.
 - Claude süreci de `bwrap` içindedir: asıl depoyu, ana dizini ve denetleyici durumunu göremez; Bash, web ve MCP
-  araçları yoktur. Sürecin ağı API için açıktır.
+  araçları yoktur. Sürecin ağı API için açıktır; yerel ağ servisleri de süreçten erişilebilir kalır. Giriş için Claude
+  yapılandırma dizini sürece görünür, başka projelerin oturumları görünmez.
 - Codex'in **çalıştırdığı komutlar** bir izin profiliyle yalnızca worktree'yi okuyabilir, yazamaz ve ağa çıkamaz.
-  Codex **sürecinin kendisi** ayrıca kapsüllenmez, çünkü iç içe sandbox bu sistemde çalışmıyor.
+  Codex **sürecinin kendisi** ayrıca kapsüllenmez, çünkü iç içe sandbox bu sistemde çalışmıyor; süreç kullanıcınızın
+  haklarıyla çalışır ve `CODEX_HOME` dizinine erişir.
+- `readonly_paths` ve `agent_readonly_paths` ile tanımlanan yolların yazılamadığı her ön kontrolde ve
+  `verify-isolation` sırasında gerçek ama zararsız bir yazma denemesiyle sınanır.
+- `agent_isolation = "none"` ile duman testi yapılamaz, dolayısıyla gözetimsiz çalışma da başlatılamaz.
 - `allowed_registries` yalnızca önizlemede gösterilir; ağ düzeyinde zorlanmaz.
 - Git'in yok saydığı beklenmeyen dosyalar `quarantine/` altına taşınır; silinmez.
 - Loglardaki gizli bilgiler kalıplarla maskelenir; bu en iyi çabadır, garanti değildir.

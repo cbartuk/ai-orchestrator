@@ -13,6 +13,7 @@ from pathlib import Path
 from .adapters.base import AgentRequest
 from .adapters.fake import FakeAdapter
 from .controller import Orchestrator
+from .gitops import Git
 from .policy import GATE_CATEGORIES, Command, Config, Gate
 from .takeover import encode
 
@@ -143,10 +144,13 @@ class _Script:
         criteria = [{"id": c, "status": "MET", "evidence": "Birim testleri geçti", "evidence_refs": ["unit"]}
                     for c in tagged("criteria")]
         findings = [{**{k: f[k] for k in ("id", "severity", "category", "file", "description")},
-                     "resolution": "OPEN", "reason": ""} for f in audit["findings"]]
+                     "resolution": "OPEN", "reason": "", "evidence_refs": [], "code_evidence": []}
+                    for f in audit["findings"]]
         if not failed and "<open_findings>" in request.prompt:
-            findings += [{**f, "resolution": "RESOLVED", "reason": "İşaret kaldırıldı, lint kapısı geçti"}
-                         for f in tagged("open_findings")]
+            head = Git(request.cwd).head()  # the last commit is the repair
+            findings += [{**{k: v for k, v in f.items() if k != "found_head"}, "resolution": "RESOLVED",
+                          "reason": "İşaret kaldırıldı, lint kapısı geçti", "evidence_refs": [head, "lint"],
+                          "code_evidence": []} for f in tagged("open_findings")]
         if failed:
             fix = decide("D-FIX", spec("T4", "Geçici işareti kaldır", ["mul.py"], "M3", "Kalite onarımı"),
                          f"Kapı başarısız: {failed}")

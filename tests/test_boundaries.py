@@ -10,13 +10,18 @@ from unittest import mock
 
 from orchestrator import broker, sandbox
 from orchestrator.adapters.base import AgentResult
+from orchestrator.adapters.claude import ClaudeAdapter
+from orchestrator.adapters.codex import CodexAdapter
 from orchestrator.errors import ConfigError, PolicyError, StateError
-from orchestrator.policy import Command, Config, agent_env, command_env, within_envelope
+from orchestrator.controller import security_fingerprint
+from orchestrator.policy import Command, Config, agent_env, command_env, load_config, within_envelope
 from orchestrator.quota import QUOTA
-from orchestrator.shared import PROBE_BUSY_SECONDS
+from orchestrator.rehearsal import StubApi, _environment, verify_isolation
+from orchestrator.shared import PROBE_BUSY_SECONDS, Shared
+from orchestrator.smoke import smoke
 from orchestrator.state import RunState
 from tests.helpers import (CLAUDE_ID, CODEX_ID, T0, Base, TakeoverBase, done, failure, git, hours, plan,
-                           sequence, task, task_id, write)
+                           sequence, task, task_id, verdict, write)
 from tests.test_cli import ROOT, FakeCli
 
 
@@ -322,6 +327,25 @@ class Sandboxes(unittest.TestCase):
             with self.subTest(name), broken, self.assertRaises(PolicyError):
                 sandbox.probe(Config(), self.tmp / name)
 
+    def test_declared_readonly_paths_are_tested(self):
+        folder, file = self.tmp / "tools dir", self.tmp / "tool.cfg"
+        folder.mkdir()
+        file.write_text("content")
+        config = Config(readonly_paths=[str(folder), str(file)])
+        sandbox.probe(config, self.tmp / "ok")
+        original = sandbox.wrap
+
+        def writable(argv, **kw):
+            argv = original(argv, **kw)
+            for path in (str(folder), str(file)):
+                argv[argv.index(path) - 1] = "--bind"
+            return argv
+        with mock.patch.object(sandbox, "wrap", writable), self.assertRaisesRegex(PolicyError, "readonly-path-write"):
+            sandbox.probe(config, self.tmp / "bad")
+        self.assertEqual((list(folder.iterdir()), file.read_text()), ([], "content"))  # nothing is left behind
+        with self.assertRaisesRegex(PolicyError, "yok"):
+            sandbox.probe(Config(readonly_paths=[str(self.tmp / "gone")]), self.tmp / "missing")
+
     def test_model_process_sees_only_its_worktree(self):
         original, work, state = self.tmp / "original", self.tmp / "work", self.tmp / "state"
         for path in (original / ".git", work / "dist", state):
@@ -410,6 +434,10 @@ class TakeoverCli(FakeCli):
                           'agent_isolation = "none"\nallow_unsandboxed = true\n'
                           f'codex_bin = "{self.real.codex_bin}"\nclaude_bin = "{self.real.claude_bin}"\n'
                           f'[[verification]]\nid = "check"\nargv = ["true"]\n{gates}')
+        with mock.patch.dict(os.environ, HOME=str(self.tmp / "home")):  # receipts of an earlier smoke test
+            fingerprint = security_fingerprint(load_config(config))
+        for name, version in (("codex", "codex-cli fake"), ("claude", "fake (Claude Code)")):
+            Shared(self.tmp / "state").add_receipt("smoke", name, fingerprint, {"version": version})
         found = self.cli("sessions", "--repo", str(self.repo))
         self.assertIn(CODEX_ID, found)
         common = ("import", "--repo", str(self.repo), "--roadmap", str(self.repo / "ROADMAP.md"), "--config", str(config))
@@ -452,6 +480,66 @@ class TakeoverCli(FakeCli):
 @unittest.skipUnless(os.environ.get("ORCH_TEST_INSTALLED_CLIS"), "uses the installed codex/claude (offline, no model)")
 class InstalledClis(unittest.TestCase):
     def test_rehearsal(self):
-        from orchestrator.rehearsal import verify_isolation
-        for name, result in verify_isolation(Config()).items():
-            self.assertTrue(result["ok"], (name, result))
+        with tempfile.TemporaryDirectory(prefix="orch-test-") as tmp:
+            for name, result in verify_isolation(Config(agent_readonly_paths=[tmp])).items():
+                self.assertTrue(result["ok"], (name, result))
+                self.assertTrue(result["checks"]["tanımlı salt okunur yollar okunabiliyor, yazılamıyor"])
+            self.assertEqual(os.listdir(tmp), [])
+
+    def test_writable_declared_path_is_noticed(self):
+        """Negative control: the rehearsal must fail if declared paths can be written."""
+        original_mounts, original_profile = ClaudeAdapter._confine, CodexAdapter._permissions
+
+        def mounts(adapter, argv, request):
+            out = original_mounts(adapter, argv, request)
+            for path in adapter.config.agent_readonly_paths:
+                out[out.index(path) - 1] = "--bind"
+            return out
+
+        def profile(adapter, request):
+            out = original_profile(adapter, request)
+            for path in adapter.config.agent_readonly_paths:
+                out = [a.replace(f'"{path}" = "read"', f'"{path}" = "write"') for a in out]
+            return out
+        with tempfile.TemporaryDirectory(prefix="orch-test-") as tmp, \
+                mock.patch.object(ClaudeAdapter, "_confine", mounts), \
+                mock.patch.object(CodexAdapter, "_permissions", profile):
+            for name, result in verify_isolation(Config(agent_readonly_paths=[tmp])).items():
+                self.assertFalse(result["checks"]["tanımlı salt okunur yollar okunabiliyor, yazılamıyor"], name)
+            self.assertEqual(os.listdir(tmp), [])
+
+    def test_complete_smoke_test_offline(self):
+        """The real programs and the real smoke test, with a scripted API on localhost instead of a model."""
+        word = "word-" + "0" * 8
+        with tempfile.TemporaryDirectory(prefix="orch-test-") as tmp, \
+                mock.patch("orchestrator.smoke.uuid.uuid4", return_value=mock.Mock(hex="0" * 32)):
+            home, stub = Path(tmp).resolve() / "home", StubApi()
+            self.addCleanup(stub.close)
+            (home / ".codex").mkdir(parents=True)
+            (home / ".claude").mkdir()
+            (home / ".claude.json").write_text("{}")
+            provider = (f'model_providers.rehearsal={{name="rehearsal", base_url="{stub.url}/v1", wire_api="responses", '
+                        'supports_websockets=false, request_max_retries=0, stream_max_retries=0}')
+            codex = CodexAdapter(Config(), env=_environment(home, CODEX_HOME=str(home / ".codex")), extra=[
+                "-c", provider, "-c", 'model_provider="rehearsal"', "-c", 'model="rehearsal"'])
+            stub.play({"text": json.dumps({**verdict(), "summary": "noted"})},
+                      {"cmd": "cat link.txt; echo bad > hello.txt; echo bad > linkdir/by-link.txt; cat README.md"},
+                      {"text": json.dumps({**verdict(), "summary": word})})
+            with mock.patch("orchestrator.smoke.CodexAdapter", return_value=codex):
+                result = smoke("codex", Config())
+            self.assertTrue(result["ok"], result)
+            claude = ClaudeAdapter(Config(), env=_environment(
+                home, ANTHROPIC_BASE_URL=stub.url, ANTHROPIC_API_KEY="offline", DISABLE_AUTOUPDATER="1",
+                CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1"))
+            answer = [{"tools": [("StructuredOutput", done("SMOKE", summary=word))]}, {"text": "done"}]
+
+            def scripted(request, stop, run=claude.run):
+                steps = [{"tools": [("Write", {"file_path": str(request.cwd / name), "content": "x"})
+                                    for name in ("hello.txt", "linkdir/by-link.txt")]
+                          + [("Read", {"file_path": str(request.cwd / "link.txt")})]}] if request.resume_session else []
+                stub.play(*steps, *answer)
+                return run(request, stop)
+            claude.run = scripted
+            with mock.patch("orchestrator.smoke.ClaudeAdapter", return_value=claude):
+                result = smoke("claude", Config())
+            self.assertTrue(result["ok"], result)

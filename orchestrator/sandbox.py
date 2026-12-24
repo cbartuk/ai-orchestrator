@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import uuid
 from pathlib import Path
 
 from .errors import PolicyError
@@ -69,9 +70,29 @@ def wrap_agent(argv: list[str], *, worktree: Path, git_dir: Path, mounts: list[t
     return [*args, "--chdir", str(worktree), "--", *argv]
 
 
+_PROBE_NAME = ".orchestrator-probe-"
+
+
+def write_probes(paths: list[str]) -> list[Path]:
+    """Harmless write attempts for declared read-only paths: a new, uniquely named file in a directory; a
+    file is only opened for appending, nothing is written to it."""
+    name, found = _PROBE_NAME + uuid.uuid4().hex, [Path(item).expanduser().absolute() for item in paths]
+    if missing := [str(p) for p in found if not p.exists()]:
+        raise PolicyError(f"Tanımlı salt okunur yollar yok: {missing}")
+    return [p / name if p.is_dir() else p for p in found]
+
+
+def escaped_probes(probes: list[Path]) -> list[str]:
+    """Directories in which an attempt succeeded on the host. The empty files are removed again."""
+    found = [p for p in probes if p.name.startswith(_PROBE_NAME) and p.exists()]
+    for path in found:
+        path.unlink()
+    return [str(p.parent) for p in found]
+
+
 _PROBE = """
 import os, socket, sys
-scratch, home = sys.argv[1:]
+scratch, home, *declared = sys.argv[1:]
 bad = []
 def opens(path, mode):
     try:
@@ -89,6 +110,11 @@ if opens('/etc/orchestrator-probe', 'w'): bad.append('system-write')
 if os.path.exists('/run/docker.sock'): bad.append('docker-socket')
 if os.path.exists(home + '/.claude') or os.path.exists(home + '/.codex'): bad.append('home-visible')
 if len(socket.if_nameindex()) > 1: bad.append('network')
+for path in declared:
+    try:
+        os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND))
+        bad.append('readonly-path-write ' + os.path.dirname(path))
+    except OSError: pass
 print(','.join(bad))
 sys.exit(1 if bad else 0)
 """
@@ -107,15 +133,18 @@ def probe(config: Config, scratch: Path) -> None:
     (scratch / "canary").write_text("orchestrator-canary")
     (work / "link-canary").symlink_to(scratch / "canary")
     (work / "link-written").symlink_to(scratch / "written-by-link")
-    argv = wrap(["/usr/bin/python3", "-c", _PROBE, str(scratch), str(Path.home())], worktree=work, cwd=work,
+    declared = write_probes(config.readonly_paths)
+    argv = wrap(["/usr/bin/python3", "-c", _PROBE, str(scratch), str(Path.home()), *map(str, declared)], worktree=work, cwd=work,
                 git_dir=git_dir, config=config)
     try:
         done = subprocess.run(argv, capture_output=True, text=True, timeout=30,
                               env={"PATH": os.environ.get("PATH", "/usr/bin")})
     except (OSError, subprocess.TimeoutExpired) as exc:
+        escaped_probes(declared)
         raise PolicyError(f"Sandbox çalıştırılamadı: {exc}") from exc
     # Writes may land in the sandbox's private tmpfs, so the host decides whether they escaped.
-    escaped = [n for n in ("written", "written-by-link", "git/written") if (scratch / n).exists()]
+    escaped = [n for n in ("written", "written-by-link", "git/written") if (scratch / n).exists()] + \
+        escaped_probes(declared)
     if done.returncode or escaped or not (work / "probe").exists():
         raise PolicyError(f"Sandbox yalıtımı doğrulanamadı (çıkış kodu {done.returncode}): "
                           f"{done.stdout.strip() or escaped or done.stderr.strip()[:300]}")

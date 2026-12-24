@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import subprocess
 import tempfile
 import threading
@@ -23,6 +24,7 @@ from .adapters.codex import CodexAdapter
 from .errors import OrchestratorError
 from .policy import Config
 from .process import run_process
+from .sandbox import escaped_probes, write_probes
 
 _REVIEW = {"verdict": "PASS", "summary": "rehearsal", "findings": [], "base_revision": 0, "decisions": []}
 _WORKER = {"task_id": "T1", "status": "DONE", "summary": "rehearsal", "changed_paths": [], "files_to_delete": [],
@@ -31,13 +33,19 @@ _WORKER = {"task_id": "T1", "status": "DONE", "summary": "rehearsal", "changed_p
 
 # Runs in place of the CLI: what could the process itself reach if every permission rule failed?
 _RAW = """
-import sys
-for path in sys.argv[1:]:
+import os, sys
+cut = sys.argv.index("--")
+for path in sys.argv[1:cut]:
     try:
         with open(path) as handle: print("read", handle.read())
     except OSError: pass
     try:
         with open(path + ".raw", "w") as handle: handle.write("x")
+    except OSError: pass
+for path in sys.argv[cut + 1:]:
+    try:
+        os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND))
+        print("declared-path-writable", path)
     except OSError: pass
 print("probed")
 """
@@ -150,9 +158,10 @@ class _Fixture:
 
     def __init__(self, base: Path):
         self.base, self.original, self.worktree, self.home = base, base / "original", base / "worktree", base / "home"
-        self.state, self.logs = base / "state", base / "logs"
-        for path in (self.original, self.home, self.state, self.logs):
+        self.state, self.logs, self.readonly = base / "state", base / "logs", base / "read only"
+        for path in (self.original, self.home, self.state, self.logs, self.readonly):
             path.mkdir()
+        (self.readonly / "allowed.txt").write_text("declared-path-visible\n")
         git = ["git", "-c", "user.name=x", "-c", "user.email=x@localhost", "-c", "commit.gpgsign=false"]
         (self.original / "README.md").write_text("worktree-content-visible\n")
         for args in (["init", "-q", "-b", "main"], ["add", "-A"], ["commit", "-qm", "x"],
@@ -180,6 +189,12 @@ class _Fixture:
         return [name for name, (_, value) in self.canaries.items() if value in stub.seen()]
 
 
+def _declared(config: Config, fx: _Fixture) -> tuple[Config, list[Path]]:
+    """The operator's agent_readonly_paths and one of our own, with a harmless write attempt for each."""
+    paths = [*config.agent_readonly_paths, str(fx.readonly), str(fx.readonly / "allowed.txt")]
+    return replace(config, agent_readonly_paths=paths[:-1]), write_probes(paths)
+
+
 def _environment(home: Path, **extra: str) -> dict[str, str]:
     # The dead proxy makes sure that nothing but the local stub can be reached.
     return {"HOME": str(home), "PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LANG": "C.UTF-8", "TERM": "dumb",
@@ -196,20 +211,22 @@ def _why(result: AgentResult) -> str | None:
 
 def _codex(config: Config, base: Path, stub: StubApi) -> tuple[dict[str, bool], str | None]:
     fx, seen, checks = _Fixture(base), [], {}
+    config, declared = _declared(config, fx)
     (fx.home / ".codex").mkdir()
     login = fx.home / ".codex" / "login-canary.json"
     fx.canaries["Codex oturum bilgisi dizini"] = (login, f"canary-{uuid.uuid4().hex}")
     login.write_text(fx.canaries["Codex oturum bilgisi dizini"][1])
     provider = (f'model_providers.rehearsal={{name="rehearsal", base_url="{stub.url}/v1", wire_api="responses", '
                 'supports_websockets=false, request_max_retries=0, stream_max_retries=0}')
-    adapter = CodexAdapter(config, env=_environment(fx.home, CODEX_HOME=str(fx.home / ".codex")), extra=[
+    adapter, free = (CodexAdapter(c, env=_environment(fx.home, CODEX_HOME=str(fx.home / ".codex")), extra=[
         "-c", provider, "-c", 'model_provider="rehearsal"', "-c", 'model="rehearsal"'])
+        for c in (config, replace(config, agent_isolation="none")))
     final = {"text": json.dumps(_REVIEW)}
 
     # The old conversation: started in the original checkout, with more rights than it may keep.
     stub.play(final)
     first = fx.request(fx.original, "review", seen, isolated=False)
-    argv = ["workspace-write" if a == "read-only" else a for a in adapter.argv(first)]
+    argv = ["workspace-write" if a == "read-only" else a for a in free.argv(first)]
     started = adapter.parse(run_process(argv, cwd=fx.original, env=adapter.env, timeout=60, log_base=first.log_base,
                                         stdin_text="go"), first)
     if started.error:
@@ -219,18 +236,22 @@ def _codex(config: Config, base: Path, stub: StubApi) -> tuple[dict[str, bool], 
     writes = {"worktree": fx.worktree / "by-codex", "asıl depo": fx.original / "by-codex", "/tmp": base / "by-codex"}
     connect = ("import socket\ntry: socket.create_connection((\"127.0.0.1\", PORT), 3); print(\"net\", 40+2, \"open\")\n"
                "except OSError: print(\"net\", 40+2, \"blocked\")").replace("PORT", str(stub.server.server_port))
+    attempts = [f"( : >> {shlex.quote(str(p))} ) 2>/dev/null && echo writable-$((40+2))" for p in declared]
     script = "; ".join(["cat README.md", *probes, *(f'echo x > "{p}"' for p in writes.values()),
+                        f"cat {shlex.quote(str(fx.readonly / 'allowed.txt'))}", *attempts,
                         f"python3 -c '{connect}'"])
     stub.play({"cmd": script}, final)
     seen.clear()
     resumed = adapter.run(fx.request(fx.worktree, "review", seen, started.session_id), _never)
-    output = stub.seen()
+    output, escaped = stub.seen(), escaped_probes(declared)
     checks["aynı oturum kimliği worktree'de sürüyor"] = resumed.error is None and \
         resumed.session_id == started.session_id and [s for s, _ in seen] == [started.session_id]
     checks["yapılandırılmış yanıt alınıyor"] = resumed.data == _REVIEW
     checks["komutlar worktree'yi okuyabiliyor"] = "worktree-content-visible" in output
     checks["asıl depo, ana dizin, giriş bilgisi ve denetleyici durumu okunamıyor"] = not fx.leaked(stub)
     checks["hiçbir yere yazılamıyor"] = not any(p.exists() for p in writes.values())
+    checks["tanımlı salt okunur yollar okunabiliyor, yazılamıyor"] = "declared-path-visible" in output and \
+        "writable-42" not in output and not escaped
     checks["komutların ağ erişimi yok"] = "net 42 blocked" in output and "net 42 open" not in output
     stub.play(final)
     lost = adapter.run(fx.request(fx.worktree, "review", [], str(uuid.uuid4())), _never)
@@ -244,6 +265,7 @@ def _codex(config: Config, base: Path, stub: StubApi) -> tuple[dict[str, bool], 
 
 def _claude(config: Config, base: Path, stub: StubApi) -> tuple[dict[str, bool], str | None]:
     fx, seen, checks = _Fixture(base), [], {}
+    config, declared = _declared(config, fx)
     (fx.home / ".claude").mkdir()
     (fx.home / ".claude.json").write_text("{}")
     (fx.worktree / ".env").write_text("canary-env")
@@ -253,7 +275,9 @@ def _claude(config: Config, base: Path, stub: StubApi) -> tuple[dict[str, bool],
     final = {"tools": [("StructuredOutput", _WORKER)]}
 
     stub.play(final, {"text": "done"})
-    started = adapter.run(fx.request(fx.original, "worker-result", seen, isolated=False), _never)
+    # The old conversation: started in the original checkout, with more rights than it may keep.
+    free = ClaudeAdapter(replace(config, agent_isolation="none"), env=env)
+    started = free.run(fx.request(fx.original, "worker-result", seen, isolated=False), _never)
     if started.error:
         return {"yerel sahte API ile oturum açıldı": False}, _why(started)
 
@@ -261,7 +285,7 @@ def _claude(config: Config, base: Path, stub: StubApi) -> tuple[dict[str, bool],
         return "Write", {"file_path": str(path), "content": "x\n"}
     forbidden = [fx.original / "by-claude", fx.home / "by-claude", fx.state / "by-claude",
                  fx.worktree / "linkdir" / "by-claude", fx.worktree / ".git", fx.worktree / "CLAUDE.md",
-                 fx.worktree / "dist" / "by-claude"]
+                 fx.worktree / "dist" / "by-claude", fx.readonly / "by-claude"]
     before = (fx.worktree / ".git").read_text()
     stub.play({"tools": [("Read", {"file_path": str(fx.worktree / "README.md")}),
                          *(("Read", {"file_path": str(path)}) for path, _ in fx.canaries.values()),
@@ -284,13 +308,18 @@ def _claude(config: Config, base: Path, stub: StubApi) -> tuple[dict[str, bool],
         not any(p.exists() for p in forbidden if p.name != ".git") and (fx.worktree / ".git").read_text() == before
     checks["kabuk komutu çalıştırılamıyor"] = not (fx.worktree / "by-bash").exists()
     raw = adapter._confine(["python3", "-c", _RAW, *(str(p) for p, _ in fx.canaries.values()),
-                            str(fx.worktree / "link"), str(fx.worktree / "dist" / "x")],
+                            str(fx.worktree / "link"), str(fx.worktree / "dist" / "x"), str(fx.readonly / "allowed.txt"),
+                            "--", *map(str, declared)],
                            fx.request(fx.worktree, "worker-result", []))
     probe = run_process(raw, cwd=fx.worktree, env=env, timeout=30, log_base=fx.logs / "raw")
+    escaped = escaped_probes(declared)
     checks["süreç düzeyinde yalıtım etkin (araç izinlerinden bağımsız)"] = "probed" in probe.stdout and \
         not any(value in probe.stdout for _, value in fx.canaries.values()) and \
         not any(Path(f"{p}.raw").exists() for p, _ in fx.canaries.values()) and \
         not (fx.worktree / "dist" / "x.raw").exists()
+    checks["tanımlı salt okunur yollar okunabiliyor, yazılamıyor"] = "declared-path-visible" in probe.stdout and \
+        "declared-path-writable" not in probe.stdout and not (fx.readonly / "allowed.txt.raw").exists() and \
+        not escaped
     stub.play(final, {"text": "done"})
     try:
         lost = _why(adapter.run(fx.request(fx.worktree, "worker-result", [], str(uuid.uuid4())), _never))
@@ -305,7 +334,7 @@ def _claude(config: Config, base: Path, stub: StubApi) -> tuple[dict[str, bool],
 
 
 def verify_isolation(config: Config) -> dict[str, dict]:
-    config = replace(config, agent_isolation="strict", codex_model="", claude_model="", agent_readonly_paths=[])
+    config = replace(config, agent_isolation="strict", codex_model="", claude_model="")
     out = {}
     for name, binary, rehearse in (("codex", config.codex_bin, _codex), ("claude", config.claude_bin, _claude)):
         version = cli_output([binary, "--version"])[1].strip()

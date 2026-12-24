@@ -31,6 +31,8 @@ WAIT_KINDS = (quota.QUOTA, quota.TRANSIENT)
 RETRYABLE = (quota.PROTOCOL, quota.TIMEOUT, quota.TURN_LIMIT)
 MAX_CONTINUATIONS = 20
 MAX_REQUESTS = 10
+HIDDEN_ACTION = ("Dosyaları inceleyip eski haline getirin, sonra: python -m orchestrator resume --run {run} . Kapıların ve "
+                 "kabulün yeniden yapılması için: python -m orchestrator resume --run {run} --retry-blocked")
 EXCERPT = 4000
 
 
@@ -306,7 +308,7 @@ class Runner:
                 return
             ready = [action for provider, action in steps if provider is None or self._available(provider)]
             if ready:
-                st.finished_at = None
+                st.finished_at = st.finished_ignored = None
                 ready[0]()
             else:
                 self._wait([provider for provider, _ in steps])
@@ -363,6 +365,9 @@ class Runner:
             self._drop_readiness()
             raise StateError("Worktree içinde beklenmeyen, commit edilmemiş değişiklikler var. "
                              f"İnceleyin: git -C {st.worktree} status")
+        if st.finished_ignored is not None and (hidden := self.hidden_changes()):
+            raise StateError("Çalışma tamamlandıktan sonra Git'in yok saydığı dosyalar değişmiş: "
+                             + ", ".join(hidden[:10]), HIDDEN_ACTION)
         self._save()
 
     def accept_head(self) -> None:
@@ -377,6 +382,7 @@ class Runner:
         self.load_approved_plan()
         commits, paths = self.git.rev_list(old, head), set(self.git.changed_paths(old, head))
         st.operator_commits += commits
+        st.finished_ignored = None
         st.head, st.partial, st.inflight, st.unapplied = head, None, None, None
         for task in st.tasks.values():
             task.pending_requests = []
@@ -399,7 +405,28 @@ class Runner:
         """Readiness belongs to one exact commit; any other content must be validated again."""
         st = self.state
         st.release_ready_head = None
-        st.final = FinalState(carried=st.final.carried, history=st.final.history)
+        st.final = FinalState(carried=gates.carry_over(st), history=st.final.history)
+
+    def hidden_changes(self) -> list[str]:
+        """Ignored files that differ from the finished run, or appeared or changed in an unfinished one."""
+        st = self.state
+        found = ignored.deviations(self.git, self.config, st.ignored_baseline if st.finished_ignored is None
+                                   else st.finished_ignored)
+        return [f"{path} ({kind} ignore edilen dosya)" for path, kind in found.items()
+                if st.finished_ignored is not None or kind != "silinmiş"]
+
+    def changed_since_finish(self) -> list[str]:
+        """Why the result of a finished run no longer describes its worktree. Changes nothing."""
+        st, out = self.state, []
+        self.load_approved_plan()
+        if self.git.branch() != st.branch:
+            out.append(f"worktree artık {st.branch} dalında değil")
+        if (head := self.git.head()) != st.head:
+            out.append(f"yeni commit {head[:12]}")
+        if self.git.is_dirty():
+            out.append("commit edilmemiş dosyalar")
+        out += self.hidden_changes()
+        return out or (self._readiness() if st.status == "RELEASE_READY" else [])
 
     def _recover_result(self, flight: dict) -> None:
         """Use the answer of a call that finished just before the controller died; do not pay for it twice."""
@@ -603,9 +630,12 @@ class Runner:
             return
         else:
             st.final.problems = []
+            st.release_ready_head = st.head
             self._status("RELEASE_READY")
             st.stop_reason = ("Üzerinde anlaşılan bütün yayın kapıları bu commit için geçti. Bu, dağıtım izni "
                               "değildir.")
+        if st.finished_ignored is None:
+            st.finished_ignored = ignored.fingerprints(self.git, self.config)
         st.next_action = f"Dalı inceleyip birleştirin: {st.branch}"
         if any(s.owned for s in st.sessions.values()):
             st.next_action += f". Oturumları geri almak için: python -m orchestrator release --run {st.run_id}"
@@ -615,9 +645,9 @@ class Runner:
             st.next_action += f". Sonraki seviye önerisi üretilemedi; yeniden: {resume} --retry-next-level"
 
     def _readiness(self) -> list[str]:
-        return gates.readiness_problems(self.plan, self.state, self.config, self.git,
-                                        [p for p in ignored.unexplained(self.git, self.config)
-                                         if p not in self.state.ignored_baseline])
+        found = ignored.deviations(self.git, self.config, self.state.ignored_baseline)
+        return gates.readiness_problems(self.plan, self.state, self.config, self.git, [
+            f"{path} ({kind})" for path, kind in found.items() if kind != "silinmiş"])
 
     # --- model calls ---------------------------------------------------------------------
 
@@ -1403,7 +1433,7 @@ class Runner:
         previous = st.final
         st.final = FinalState(
             cycle=previous.cycle + 1, head=st.head, revision=st.plan_revision,
-            gates=gates.evaluate(self.config, checks), signatures=previous.signatures, carried=previous.carried,
+            gates=gates.evaluate(self.config, checks), signatures=previous.signatures, carried=gates.carry_over(st),
             history=previous.history,
             checks={cid: {k: v for k, v in c.items() if k != "stdout"} for cid, c in checks.items()})
         self._log("gates", "Yayın kapıları: " + ", ".join(f"{g['id']}={g['status']}" for g in st.final.gates),
@@ -1419,13 +1449,19 @@ class Runner:
         problem = result.error.message if result.error else None
         if not problem and len({f["id"] for f in result.data["findings"]}) != len(result.data["findings"]):
             problem = "bulgu kimlikleri benzersiz değil"
+        if not problem:
+            wrong = [f"finding id {f['id']} belongs to an earlier finding" for f in result.data["findings"]
+                     if f["id"] in {c["id"] for c in st.final.carried}]
+            problem = "; ".join(wrong + gates.misplaced(result.data["findings"], self.git, st.head))
         if problem:
+            st.op_feedback["audit"] = [redact(problem)]
             self._log("audit_invalid", f"Kalite taraması tamamlanamadı: {problem}", reason=problem)
             if self._op_failed("audit") >= self.config.max_worker_attempts_per_task:
                 st.op_failures.pop("audit")
                 raise NeedsHuman(f"Kalite taraması tamamlanamadı: {problem}")
             return
         st.op_failures.pop("audit", None)
+        st.op_feedback.pop("audit", None)
         st.final.audit = json.loads(redact(json.dumps(result.data, ensure_ascii=False)))
         self._log("audit", f"Kalite taraması: {len(result.data['findings'])} bulgu", findings=len(result.data["findings"]))
 
@@ -1472,9 +1508,6 @@ class Runner:
                               "gates": {g["id"]: g["status"] for g in final.gates}, "at": iso(self.clock.now())})
         self._log("acceptance", f"Nihai değerlendirme (döngü {final.cycle}): {data['verdict']}", verdict=data["verdict"],
                   cycle=final.cycle, head=st.head)
-        final.carried = [{**f, "id": f["id"] if f["id"] in {c["id"] for c in final.carried} else
-                          f"C{final.cycle}-{f['id']}"[:64]} for f in data["findings"]
-                         if f["severity"] in gates.SEVERE and f["resolution"] == "OPEN"]
         if data["verdict"] == "ACCEPT":
             st.release_ready_head = st.head
         elif data["verdict"] == "CHANGES_REQUIRED":

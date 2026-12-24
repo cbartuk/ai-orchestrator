@@ -61,6 +61,10 @@ class Git:
         path = path.removeprefix("./").rstrip("/")
         return bool(self.run("ls-tree", "-z", commit, "--", path, check=False))
 
+    def read(self, commit: str, path: str) -> str:
+        """Content of a file in a commit; empty if it does not exist there."""
+        return self.run("cat-file", "blob", f"{commit}:{path}", check=False)
+
     def add_worktree(self, path: Path, branch: str, commit: str) -> None:
         self.run("worktree", "add", "-b", branch, str(path), commit)
 

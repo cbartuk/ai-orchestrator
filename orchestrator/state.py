@@ -125,7 +125,7 @@ class FinalState:
     acceptance: dict | None = None
     problems: list[str] = field(default_factory=list)
     signatures: list[str] = field(default_factory=list)
-    carried: list[dict] = field(default_factory=list)   # severe findings still open after earlier cycles
+    carried: list[dict] = field(default_factory=list)   # severe findings still open, with the commit they were found at
     history: list[dict] = field(default_factory=list)
 
 
@@ -184,6 +184,7 @@ class RunState:
     overage_confirmed_by: str = ""
     isolation: str = ""                      # how the model processes of the last run were confined
     ignored_baseline: dict[str, str] = field(default_factory=dict)
+    finished_ignored: dict[str, str] | None = None   # the same at the moment the run was finished
 
     def to_dict(self) -> dict:
         return asdict(self)

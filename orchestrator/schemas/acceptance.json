@@ -72,7 +72,9 @@
           "file",
           "description",
           "resolution",
-          "reason"
+          "reason",
+          "evidence_refs",
+          "code_evidence"
         ],
         "properties": {
           "id": {
@@ -107,6 +109,31 @@
           },
           "reason": {
             "type": "string"
+          },
+          "evidence_refs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "code_evidence": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "path",
+                "quote"
+              ],
+              "properties": {
+                "path": {
+                  "type": "string"
+                },
+                "quote": {
+                  "type": "string"
+                }
+              }
+            }
           }
         }
       }

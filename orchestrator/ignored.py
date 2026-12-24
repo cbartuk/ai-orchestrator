@@ -46,6 +46,17 @@ def _saved(quarantine: Path, path: str) -> Path:
     return quarantine / "baseline" / hashlib.sha256(path.encode("utf-8", "surrogateescape")).hexdigest()
 
 
+def fingerprints(git: Git, config: Config) -> dict[str, str]:
+    return {p: _fingerprint(git.path / p) for p in unexplained(git, config)}
+
+
+def deviations(git: Git, config: Config, known: dict[str, str]) -> dict[str, str]:
+    """Unexpected ignored files compared with an earlier state: path -> what happened. Only reads."""
+    current = fingerprints(git, config)
+    return {**{p: "değiştirilmiş" if p in known else "beklenmeyen" for p, v in current.items() if known.get(p) != v},
+            **{p: "silinmiş" for p in known if p not in current}}
+
+
 def quarantine_new(git: Git, before: list[str], quarantine: Path, label: str) -> list[str]:
     """The worker has no command tools, so every ignored file that appears during its call was written by
     hand, even inside an otherwise allowed output directory."""
@@ -74,20 +85,13 @@ def baseline(git: Git, config: Config, quarantine: Path) -> dict[str, str]:
 
 def enforce(git: Git, config: Config, known: dict[str, str], quarantine: Path, label: str) -> list[str]:
     """Move unexpected ignored files away, restore changed ones and say what happened."""
-    problems = []
-    current = {p: _fingerprint(git.path / p) for p in unexplained(git, config)}
-    for path, value in current.items():
-        if known.get(path) == value:
-            continue
-        target = quarantine / label / path
-        target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        shutil.move(git.path / path, target)
-        problems.append(f"{path} ({'değiştirilmiş' if path in known else 'beklenmeyen'} ignore edilen dosya)")
-    for path in known:
-        if current.get(path) != known[path]:
-            if path not in current:
-                problems.append(f"{path} (silinmiş ignore edilen dosya)")
-            if (saved := _saved(quarantine, path)).exists():
-                (git.path / path).parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(saved, git.path / path)
-    return problems
+    found = deviations(git, config, known)
+    for path, kind in found.items():
+        if kind != "silinmiş":
+            target = quarantine / label / path
+            target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            shutil.move(git.path / path, target)
+        if path in known and (saved := _saved(quarantine, path)).exists():
+            (git.path / path).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(saved, git.path / path)
+    return [f"{path} ({kind} ignore edilen dosya)" for path, kind in found.items()]

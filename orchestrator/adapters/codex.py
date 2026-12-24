@@ -14,7 +14,7 @@ import shutil
 from pathlib import Path
 from typing import Callable
 
-from ..errors import ConfigError
+from ..errors import ConfigError, PolicyError
 from ..policy import Config, agent_env
 from ..process import ProcessResult, run_process
 from ..quota import PROTOCOL, TIMEOUT, ErrorInfo, classify
@@ -41,8 +41,10 @@ class CodexAdapter:
         return binary.parent.parent if binary.suffix == ".js" else binary.parent
 
     def _permissions(self, request: AgentRequest) -> list[str]:
-        if self.config.agent_isolation == "none" or request.isolation is None:
+        if self.config.agent_isolation == "none":
             return ["--sandbox", "read-only"]
+        if request.isolation is None:
+            raise PolicyError("Codex çağrısı için yalıtım tanımlanmamış; yalıtımsız başlatılmaz.")
         visible = [request.cwd, request.isolation.git_dir, self._package(),
                    *(Path(p).expanduser().absolute() for p in self.config.agent_readonly_paths)]
         table = ", ".join(f"{json.dumps(str(p), ensure_ascii=False)} = \"read\"" for p in dict.fromkeys(visible))

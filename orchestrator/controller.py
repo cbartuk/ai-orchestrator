@@ -10,6 +10,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import signal
 import subprocess
 import sys
@@ -17,12 +18,12 @@ import tempfile
 import threading
 import time
 from contextlib import contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Callable
 
-from . import sandbox, takeover
-from .adapters.base import Adapter
+from . import gates, sandbox, takeover
+from .adapters.base import Adapter, AgentRequest, Isolation
 from .adapters.claude import ClaudeAdapter
 from .adapters.codex import CodexAdapter
 from .errors import ApprovalError, ConfigError, LockError, OrchestratorError, StateError
@@ -32,10 +33,10 @@ from .policy import Config, agent_env
 from .process import is_running, terminate
 from .quota import clear_wait
 from .reporting import build_report, write_report
-from .runner import Clock, Runner
+from .runner import HIDDEN_ACTION, Clock, Runner
 from .shared import Shared
-from .state import (FINISHED, FinalState, ProviderState, RunState, RunStore, SessionState, atomic_write, default_state_root, iso,
-                    private_dir, utcnow)
+from .state import (FINISHED, FinalState, ProviderState, RunState, RunStore, SessionState, atomic_write, canonical_hash,
+                    default_state_root, iso, private_dir, utcnow)
 
 AdapterFactory = Callable[[Config], dict[str, Adapter]]
 PROVIDERS = ("codex", "claude")
@@ -43,6 +44,61 @@ OVERAGE = ("Ücretli ek kullanımı bu araç önleyemez, yalnızca sonradan fark
            "kullanımın (extra usage / kredi) kapalı olduğunu kontrol edin ve --confirm-no-overage ile onaylayın.")
 CLOSED = ("Etkileşimli codex/claude terminalleri kilitlerimizi tanımaz. Devralınan oturumların açık olduğu bütün "
           "terminalleri işleri bitince kapatın ve --confirm-sessions-closed ile onaylayın.")
+
+
+# Settings without influence on what a process may reach. Everything else counts, also settings added later.
+_NOT_SECURITY = (
+    "enable_real_adapters", "require_human_plan_approval", "max_worker_attempts_per_task", "max_review_repair_rounds",
+    "max_transient_retries", "max_command_rounds_per_attempt", "max_replans_per_task", "max_quality_cycles",
+    "claude_max_turns_per_call", "worker_timeout_seconds", "review_timeout_seconds", "plan_timeout_seconds",
+    "consult_codex_on_blocker", "propose_next_level", "dynamic_planning", "roadmap_trace_strict", "autonomous_risk",
+    "product_acceptance", "out_of_scope", "gate", "quota_fallback_probe_initial_seconds",
+    "quota_fallback_probe_max_seconds", "allow_extra_usage", "on_overage", "codex_model", "claude_model")
+
+
+def security_fingerprint(config: Config) -> str:
+    """Deterministic value of the security configuration that is really in effect on this machine.
+
+    It covers the settings, the current targets of all configured paths and programs, and the permission
+    flags and mounts which this version of the controller derives from them.
+    """
+    def where(path: str | Path) -> list[str]:
+        path = Path(path).expanduser().absolute()
+        return [str(path), str(path.resolve())]
+
+    data = {k: v for k, v in asdict(config).items() if k not in _NOT_SECURITY}
+    for name in ("readonly_paths", "agent_readonly_paths"):
+        data[name] = sorted(where(p) for p in data[name])
+    for name in ("env_passthrough", "protected_paths", "allowed_paths", "allowed_generated"):
+        data[name] = sorted(data[name])
+    for name in ("verification", "setup", "profile"):
+        data[name] = sorted(({k: v for k, v in c.items() if k not in ("description", "timeout_seconds", "always")}
+                             for c in data[name]), key=lambda c: c["id"])
+    env = agent_env()
+    codex_home = Path(env.get("CODEX_HOME") or Path(env.get("HOME", "")) / ".codex")
+    data["homes"] = [where(env.get("HOME", "")), where(codex_home),
+                     where(env.get("CLAUDE_CONFIG_DIR") or Path(env.get("HOME", "")) / ".claude")]
+    data["programs"] = [where(shutil.which(b, path=env.get("PATH")) or b) for b in (config.codex_bin, config.claude_bin)]
+    if not config.codex_ignore_user_config and (codex_home / "config.toml").is_file():
+        data["codex_user_config"] = hashlib.sha256((codex_home / "config.toml").read_bytes()).hexdigest()
+
+    work, git_dir = Path("/WORKTREE"), Path("/GIT_DIR")
+    isolation = Isolation(git_dir, [Path("/HIDDEN")], [work / "FROZEN"])
+    neutral = replace(config, codex_model="", claude_model="", claude_max_turns_per_call=1,
+                      readonly_paths=sorted(config.readonly_paths),  # each is mounted onto itself: order has no effect
+                      agent_readonly_paths=sorted(config.agent_readonly_paths))
+    data["flags"] = []
+    for adapter in (CodexAdapter(neutral), ClaudeAdapter(neutral)):
+        for resume, read_only in ((None, False), ("SESSION", False), (None, True)):
+            argv = adapter.argv(AgentRequest("review", "", work, "review", 1, Path("log"), resume, read_only=read_only,
+                                             isolation=isolation))
+            data["flags"].append([a for n, a in enumerate(argv) if n == 0 or argv[n - 1] not in (
+                "--json-schema", "--output-schema")])
+    data["mounts"] = [sandbox.wrap(["x"], worktree=work, cwd=work, git_dir=git_dir, config=neutral, network=network)
+                      for network in (False, True)]
+    data["mounts"].append(sandbox.wrap_agent(["x"], worktree=work, git_dir=git_dir, hidden=isolation.hidden,
+                                             frozen=isolation.frozen, mounts=[]))
+    return canonical_hash(data)
 
 
 def real_adapters(config: Config) -> dict[str, Adapter]:
@@ -74,16 +130,18 @@ def preflight(config: Config, real: bool = True, resume: bool = False, accounts:
 
 def missing_evidence(config: Config, versions: dict, shared: Shared, state: RunState | None,
                      supervised: bool) -> list[str]:
-    """What has not been proven yet on this machine for these CLI versions; empty = may start."""
-    out = []
-    for name in PROVIDERS:
-        receipt = shared.receipt("isolation", name)
+    """What has not been proven yet on this machine for these CLI versions with exactly this security
+    configuration; empty = may start."""
+    out, fingerprint = [], security_fingerprint(config)
+    for name in (p for p in PROVIDERS if p in versions):
+        what = f"{name} {versions[name]} ve bu güvenlik yapılandırması ({fingerprint[:12]}) için"
+        receipt = shared.receipt("isolation", name, fingerprint)
         if config.agent_isolation == "strict" and (receipt or {}).get("version") != versions[name]:
-            out.append(f"{name} {versions[name]} için izolasyon doğrulanmadı (model çağrısı yapmaz): "
+            out.append(f"{what} izolasyon doğrulanmadı (model çağrısı yapmaz): "
                        "python -m orchestrator verify-isolation --config CONFIG")
-        receipt = shared.receipt("smoke", name)
+        receipt = shared.receipt("smoke", name, fingerprint)
         if not supervised and (receipt or {}).get("version") != versions[name]:
-            out.append(f"{name} {versions[name]} için gerçek duman testi yok (kota harcar): python -m orchestrator "
+            out.append(f"{what} gerçek duman testi yok (kota harcar): python -m orchestrator "
                        f"smoke --provider {name} --config CONFIG --confirm-real-call")
     if not supervised and state:
         out += [f"{s.provider} oturumunun gerçekten sürdürülebildiği henüz bu çalışmada görülmedi: önce gözetimli "
@@ -343,6 +401,8 @@ class Orchestrator:
                     clear_wait(provider)
                     self.shared.clear_quota(provider.account)
             if retry_blocked:
+                if state.finished_ignored is not None and runner.hidden_changes():
+                    state.release_ready_head = None  # validated again from the start
                 self._retry_blocked(store, state)
             if retry_next_level and state.next_level_status == "FAILED":
                 state.next_level_status = "NOT_STARTED"
@@ -465,7 +525,7 @@ class Orchestrator:
         counts: dict[str, int] = {}
         for task in state.tasks.values():
             counts[task.status] = counts.get(task.status, 0) + 1
-        stale = self._stale(state)
+        stale, action = self._stale(store, state)
         return {"run_id": run_id, "status": "HUMAN_REQUIRED" if stale else state.status, "running": store.lock().held_elsewhere(),
                 "repo": state.repo, "worktree": state.worktree, "branch": state.branch,
                 "baseline": state.baseline_commit, "head": state.head,
@@ -485,8 +545,7 @@ class Orchestrator:
                 "gates": {g["id"]: g["status"] for g in state.final.gates},
                 "next_level": state.next_level_status,
                 "stop_reason": stale or state.stop_reason,
-                "next_action": f"python -m orchestrator resume --run {run_id} --accept-head" if stale
-                else state.next_action,
+                "next_action": action if stale else state.next_action,
                 "updated_at": state.updated_at, "report": str(store.report_file)}
 
     def list_runs(self) -> list[dict]:
@@ -498,6 +557,10 @@ class Orchestrator:
         store = self.store(run_id)
         state = store.load()
         plan = self._current_plan(store, state)
+        stale, action = self._stale(store, state)
+        if stale:  # shown, not saved: the recorded result is valid again once the change is undone
+            state.status, state.stop_reason, state.next_action = "HUMAN_REQUIRED", stale, action
+            state.final.problems = [stale]
         if store.lock().held_elsewhere():
             return build_report(store, state, plan)
         write_report(store, state, plan)
@@ -524,23 +587,28 @@ class Orchestrator:
         plan = store.read_json(store.plan_file)["plan"] if store.plan_file.exists() else None
         return normalise(plan) if plan else {}
 
-    @staticmethod
-    def _stale(state: RunState) -> str:
-        """A finished run speaks for one commit. Say so if the branch has moved on since."""
+    def _stale(self, store: RunStore, state: RunState) -> tuple[str, str]:
+        """(why, what to do) if a finished run no longer describes its commit and worktree; empty = still valid.
+        What cannot be checked does not count as valid."""
         if state.status not in FINISHED:
-            return ""
+            return "", ""
+        accept = f"python -m orchestrator resume --run {state.run_id} --accept-head"
+        prefix = f"{state.status} yalnızca {state.head[:12]} commit'i ve o andaki dosyalar için geçerliydi: "
+        if not Path(state.worktree).is_dir():  # the operator removed the worktree; the branch may still exist
+            try:
+                head = Git(Path(state.repo)).commit_of(f"refs/heads/{state.branch}")
+            except (OrchestratorError, OSError):
+                return "", ""  # merged and removed: the recorded commit is all there is to talk about
+            return ("", "") if head == state.head else (f"{prefix}yeni commit {head[:12]}", accept)
         try:
-            if Path(state.worktree).is_dir():
-                git = Git(Path(state.worktree))
-                head, dirty = git.head(), git.is_dirty()
-            else:  # the operator removed the worktree; the branch may still exist
-                head, dirty = Git(Path(state.repo)).commit_of(f"refs/heads/{state.branch}"), False
-        except (OrchestratorError, OSError):
-            return ""  # merged and removed: the recorded commit is all there is to talk about
-        if head == state.head and not dirty:
-            return ""
-        return (f"{state.status} yalnızca {state.head[:12]} commit'i için geçerliydi; dalda incelenmemiş değişiklik "
-                f"var ({'commit edilmemiş dosyalar' if head == state.head else head[:12]}).")
+            runner = self._runner(store, state, self._config(store), {})
+            changes = runner.changed_since_finish()
+            moved = runner.git.head() != state.head or runner.git.is_dirty()
+        except (OrchestratorError, OSError, KeyError) as exc:
+            changes, moved = [f"denetlenemedi: {exc}"], False
+        if not changes:
+            return "", ""
+        return prefix + "; ".join(changes)[:1500], accept if moved else HIDDEN_ACTION.format(run=state.run_id)
 
     def _require(self, config: Config, versions: dict, state: RunState | None, supervised: bool) -> None:
         if not self.real:
@@ -590,7 +658,8 @@ class Orchestrator:
         state.op_failures.clear()
         state.op_feedback.clear()
         if not state.release_ready_head:  # a new bounded series of quality cycles
-            state.final = FinalState(carried=state.final.carried, history=state.final.history)
+            state.final = FinalState(carried=gates.carry_over(state), history=state.final.history)
+            state.finished_ignored = None
         for review in state.reviews.values():
             if review.status in ("FAILED", "HUMAN_REQUIRED"):
                 review.status, review.repair_rounds = "REPAIRING", 0
