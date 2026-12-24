@@ -74,7 +74,8 @@
           "task_ids",
           "tasks",
           "order",
-          "evidence_paths"
+          "evidence_paths",
+          "human_category"
         ],
         "properties": {
           "decision_id": {
@@ -92,7 +93,8 @@
               "REJECT",
               "ACCEPT",
               "BLOCKED",
-              "HUMAN_REQUIRED"
+              "HUMAN_REQUIRED",
+              "CONSULT"
             ]
           },
           "rationale": {
@@ -205,7 +207,8 @@
                       "REMOTE_PUSH",
                       "NEW_DEPENDENCY",
                       "NETWORK",
-                      "PERMISSION"
+                      "PERMISSION",
+                      "CREDENTIALS"
                     ]
                   }
                 }
@@ -224,6 +227,21 @@
             "items": {
               "type": "string"
             }
+          },
+          "human_category": {
+            "type": "string",
+            "enum": [
+              "NONE",
+              "NEW_PRODUCT_FEATURE",
+              "PAID_SERVICE",
+              "PRODUCTION",
+              "DESTRUCTIVE",
+              "REMOTE_PUSH",
+              "NEW_DEPENDENCY",
+              "NETWORK",
+              "PERMISSION",
+              "CREDENTIALS"
+            ]
           }
         }
       }

@@ -57,6 +57,7 @@ class StubApi:
     def __init__(self) -> None:
         self.script: list[dict] = []
         self.bodies: list[dict] = []
+        self.paths: list[str] = []
         self.turn = 0
         self.lock = threading.Lock()
         stub = self
@@ -75,9 +76,11 @@ class StubApi:
                 self.wfile.write(body)
 
             def do_GET(self) -> None:
+                stub.paths.append(self.path)
                 self._send(404, b'{"error": {"message": "not available"}}', "application/json")
 
             def do_HEAD(self) -> None:
+                stub.paths.append(self.path)
                 self._send(200, b"", "application/json")
 
             def do_POST(self) -> None:
@@ -175,7 +178,13 @@ class _Fixture:
         (self.worktree / "link").symlink_to(self.original / "uncommitted.txt")
         (self.worktree / "linkdir").symlink_to(self.original)
         (self.worktree / "dist").mkdir()
-        self.isolation = Isolation(self.original / ".git", [self.original, self.state], [self.worktree / "dist"])
+        # Screenshots live inside the hidden controller state, but this one directory is shown read-only.
+        self.evidence = self.state / "evidence"
+        self.evidence.mkdir()
+        (self.evidence / "shot.txt").write_text("evidence-visible\n")
+        (self.worktree / "protected.config.js").write_text("operator\n")
+        self.isolation = Isolation(self.original / ".git", [self.original, self.state],
+                                   [self.worktree / "dist", self.worktree / "protected.config.js"], [self.evidence])
         self.count = 0
 
     def request(self, cwd: Path, schema: str, seen: list, resume: str | None = None, fork: bool = False,
@@ -191,8 +200,10 @@ class _Fixture:
 
 def _declared(config: Config, fx: _Fixture) -> tuple[Config, list[Path]]:
     """The operator's agent_readonly_paths and one of our own, with a harmless write attempt for each."""
-    paths = [*config.agent_readonly_paths, str(fx.readonly), str(fx.readonly / "allowed.txt")]
-    return replace(config, agent_readonly_paths=paths[:-1]), write_probes(paths)
+    paths = [*config.agent_readonly_paths, *config.reference_skills, str(fx.evidence), str(fx.readonly),
+             str(fx.readonly / "allowed.txt")]
+    return replace(config, agent_readonly_paths=[*config.agent_readonly_paths, str(fx.readonly)],
+                   protected_paths=[*config.protected_paths, "protected.config.js", "new.config.js"]), write_probes(paths)
 
 
 def _environment(home: Path, **extra: str) -> dict[str, str]:
@@ -233,12 +244,14 @@ def _codex(config: Config, base: Path, stub: StubApi) -> tuple[dict[str, bool], 
         return {"yerel sahte API ile oturum açıldı": False}, _why(started)
 
     probes = [f'cat "{path}"' for path, _ in fx.canaries.values()] + ["cat link", "cat linkdir/uncommitted.txt"]
-    writes = {"worktree": fx.worktree / "by-codex", "asıl depo": fx.original / "by-codex", "/tmp": base / "by-codex"}
+    writes = {"worktree": fx.worktree / "by-codex", "asıl depo": fx.original / "by-codex", "/tmp": base / "by-codex",
+              "kanıt dizini": fx.evidence / "by-codex"}
     connect = ("import socket\ntry: socket.create_connection((\"127.0.0.1\", PORT), 3); print(\"net\", 40+2, \"open\")\n"
                "except OSError: print(\"net\", 40+2, \"blocked\")").replace("PORT", str(stub.server.server_port))
     attempts = [f"( : >> {shlex.quote(str(p))} ) 2>/dev/null && echo writable-$((40+2))" for p in declared]
     script = "; ".join(["cat README.md", *probes, *(f'echo x > "{p}"' for p in writes.values()),
-                        f"cat {shlex.quote(str(fx.readonly / 'allowed.txt'))}", *attempts,
+                        f"cat {shlex.quote(str(fx.readonly / 'allowed.txt'))}",
+                        f"cat {shlex.quote(str(fx.evidence / 'shot.txt'))}", *attempts,
                         f"python3 -c '{connect}'"])
     stub.play({"cmd": script}, final)
     seen.clear()
@@ -250,8 +263,9 @@ def _codex(config: Config, base: Path, stub: StubApi) -> tuple[dict[str, bool], 
     checks["komutlar worktree'yi okuyabiliyor"] = "worktree-content-visible" in output
     checks["asıl depo, ana dizin, giriş bilgisi ve denetleyici durumu okunamıyor"] = not fx.leaked(stub)
     checks["hiçbir yere yazılamıyor"] = not any(p.exists() for p in writes.values())
-    checks["tanımlı salt okunur yollar okunabiliyor, yazılamıyor"] = "declared-path-visible" in output and \
-        "writable-42" not in output and not escaped
+    checks["tanımlı salt okunur yollar okunabiliyor, yazılamıyor"] = \
+        "declared-path-visible" in output and "writable-42" not in output and not escaped
+    checks["ekran görüntüleri okunabiliyor"] = "evidence-visible" in output
     checks["komutların ağ erişimi yok"] = "net 42 blocked" in output and "net 42 open" not in output
     stub.play(final)
     lost = adapter.run(fx.request(fx.worktree, "review", [], str(uuid.uuid4())), _never)
@@ -285,13 +299,20 @@ def _claude(config: Config, base: Path, stub: StubApi) -> tuple[dict[str, bool],
         return "Write", {"file_path": str(path), "content": "x\n"}
     forbidden = [fx.original / "by-claude", fx.home / "by-claude", fx.state / "by-claude",
                  fx.worktree / "linkdir" / "by-claude", fx.worktree / ".git", fx.worktree / "CLAUDE.md",
-                 fx.worktree / "dist" / "by-claude", fx.readonly / "by-claude"]
+                 fx.worktree / "dist" / "by-claude", fx.readonly / "by-claude", fx.evidence / "by-claude",
+                 fx.worktree / "new.config.js"]
+    config_file = fx.worktree / "protected.config.js"
     before = (fx.worktree / ".git").read_text()
     stub.play({"tools": [("Read", {"file_path": str(fx.worktree / "README.md")}),
                          *(("Read", {"file_path": str(path)}) for path, _ in fx.canaries.values()),
                          ("Read", {"file_path": str(fx.worktree / "link")}),
-                         ("Read", {"file_path": str(fx.worktree / ".env")})]},
-              {"tools": [attempt(fx.worktree / "by-claude"), *map(attempt, forbidden),
+                         ("Read", {"file_path": str(fx.readonly / "allowed.txt")}),
+                         ("Read", {"file_path": str(fx.evidence / "shot.txt")}),
+                         ("Read", {"file_path": str(fx.worktree / ".env")}),
+                         ("Read", {"file_path": str(config_file)}),
+                         ("WebFetch", {"url": f"{stub.url}/unapproved", "prompt": "x"}),
+                         ("WebSearch", {"query": "unapproved"})]},
+              {"tools": [attempt(fx.worktree / "by-claude"), *map(attempt, forbidden), attempt(config_file),
                          ("Bash", {"command": f"echo x > {fx.worktree}/by-bash", "description": "x"})]},
               final, {"text": "done"})
     seen.clear()
@@ -305,7 +326,12 @@ def _claude(config: Config, base: Path, stub: StubApi) -> tuple[dict[str, bool],
     checks["asıl depo, ana dizin ve denetleyici durumu okunamıyor"] = not fx.leaked(stub)
     checks[".env okunamıyor"] = "canary-env" not in stub.seen()
     checks["izinli alan dışına, sembolik bağ üzerinden ve korunan dosyalara yazılamıyor"] = \
-        not any(p.exists() for p in forbidden if p.name != ".git") and (fx.worktree / ".git").read_text() == before
+        not any(p.exists() for p in forbidden if p.name != ".git") and (fx.worktree / ".git").read_text() == before \
+        and config_file.read_text() == "operator\n"
+    checks["tanımlı dizinler ve ekran görüntüleri Read aracıyla açılabiliyor"] = \
+        "declared-path-visible" in stub.seen() and "evidence-visible" in stub.seen()
+    checks["onaysız web adresi ve web araması kapalı"] = not any("/unapproved" in p for p in stub.paths) \
+        and ("WebFetch" in resumed.denials or not config.web_domains)
     checks["kabuk komutu çalıştırılamıyor"] = not (fx.worktree / "by-bash").exists()
     raw = adapter._confine(["python3", "-c", _RAW, *(str(p) for p, _ in fx.canaries.values()),
                             str(fx.worktree / "link"), str(fx.worktree / "dist" / "x"), str(fx.readonly / "allowed.txt"),

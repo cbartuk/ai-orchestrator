@@ -46,7 +46,8 @@ class CodexAdapter:
         if request.isolation is None:
             raise PolicyError("Codex çağrısı için yalıtım tanımlanmamış; yalıtımsız başlatılmaz.")
         visible = [request.cwd, request.isolation.git_dir, self._package(),
-                   *(Path(p).expanduser().absolute() for p in self.config.agent_readonly_paths)]
+                   *(Path(p).expanduser().absolute() for p in self.config.agent_visible()),
+                   *request.isolation.readable]
         table = ", ".join(f"{json.dumps(str(p), ensure_ascii=False)} = \"read\"" for p in dict.fromkeys(visible))
         return ["-c", 'default_permissions="orchestrator"',
                 "-c", f'permissions.orchestrator={{filesystem={{":minimal" = "read", {table}}}}}']
@@ -55,7 +56,7 @@ class CodexAdapter:
         # Options must precede `resume`: that subcommand has neither --sandbox nor --cd, and without them
         # Codex reuses the directory and the permissions the session had before.
         args = [self.config.codex_bin, "exec", *self._permissions(request), "--json", "--color", "never",
-                "--ignore-rules", "-c", 'approval_policy="never"', "-c", 'web_search="disabled"',
+                "--ignore-rules", "-c", 'approval_policy="never"', "-c", f'web_search="{self.config.codex_web_search}"',
                 "-c", "features.multi_agent=false"]
         if not request.resume_session:
             args.append("--no-subagents")  # refused together with resume and fork
@@ -66,7 +67,8 @@ class CodexAdapter:
         args += [*self.extra, "--output-schema", str(schema_path(request.schema)), "--cd", str(request.cwd)]
         if request.resume_session:
             args += ["fork" if request.fork else "resume", request.resume_session]
-        return [*args, "-"]
+        # The option takes several values, so "=" keeps it from swallowing the "-" that follows.
+        return [*args, *(f"--image={p}" for p in request.images), "-"]
 
     def preflight(self, resume: bool = False) -> dict:
         _, version = cli_output([self.config.codex_bin, "--version"])

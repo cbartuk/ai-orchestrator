@@ -52,6 +52,7 @@ class Git:
         return self.run("symbolic-ref", "--short", "HEAD", check=False).strip()
 
     def is_dirty(self) -> bool:
+        self._refuse_nested()
         return bool(self.run("status", "--porcelain", "-z", "--untracked-files=all"))
 
     def is_ancestor(self, old: str, new: str) -> bool:
@@ -70,7 +71,18 @@ class Git:
 
     # --- working tree as a tree object ---------------------------------------------------
 
+    def _refuse_nested(self) -> None:
+        """A submodule directory of the run's worktree is empty. A repository in it was made by code from the
+        worktree, and Git would run `status` in there with the filter commands of its configuration."""
+        if not (self.path / ".git").is_file():
+            return  # an operator's own checkout
+        for entry in self.run("ls-tree", "-r", "-z", "HEAD").split("\0"):
+            meta, _, path = entry.partition("\t")
+            if meta.startswith("160000 ") and os.path.lexists(self.path / path / ".git"):
+                raise GitError(f"alt modül dizininde beklenmeyen bir Git deposu var: {path}")
+
     def _with_index(self, action):
+        self._refuse_nested()
         with tempfile.TemporaryDirectory(prefix="orch-index-") as tmp:
             index = os.path.join(tmp, "index")
             self.run("read-tree", "HEAD", index=index)
@@ -98,6 +110,7 @@ class Git:
 
     def ignored(self) -> list[str]:
         """Ignored files and directories in the worktree; whole ignored directories are one entry."""
+        self._refuse_nested()
         raw = self.run("status", "--porcelain", "-z", "--ignored=traditional", "--untracked-files=normal")
         return [entry[3:].rstrip("/") for entry in raw.split("\0") if entry.startswith("!! ")]
 
@@ -121,8 +134,18 @@ class Git:
         self.run("read-tree", new)
         self.run("update-index", "-q", "--refresh", check=False)
 
+    def merged_tree(self, ours: str, theirs: str) -> str | None:
+        """Tree of a clean three-way merge, or None on conflicts. Touches neither files nor branches."""
+        lines = self.run("merge-tree", "--write-tree", "--no-messages", ours, theirs, check=False).split()
+        return lines[0] if len(lines) == 1 else None
+
     def keep_ref(self, name: str, commit: str) -> None:
         self.run("update-ref", name, commit)
+
+    def refs(self, prefix: str) -> dict[str, str]:
+        """{reference: tree} for all references to commits below prefix."""
+        return dict(line.split(" ") for line in self.run(
+            "for-each-ref", "--format=%(refname) %(tree)", prefix).splitlines())
 
     def message(self, commit: str) -> str:
         return self.run("log", "-1", "--format=%B", commit)

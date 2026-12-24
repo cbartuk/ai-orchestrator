@@ -15,8 +15,9 @@ from .policy import Config
 
 
 def wrap(argv: list[str], *, worktree: Path, cwd: Path, git_dir: Path, config: Config,
-         network: bool = False) -> list[str]:
+         network: bool = False, extra: list[str] = ()) -> list[str]:
     """Read-only system, hidden /home, /run and /tmp, writable worktree, no network by default.
+    extra: mounts of the command's gateway and caches (see gateway.py).
 
     /run is hidden because a network namespace does not block Unix sockets
     (docker.sock would be a full escape).
@@ -37,7 +38,7 @@ def wrap(argv: list[str], *, worktree: Path, cwd: Path, git_dir: Path, config: C
     dot_git = worktree / ".git"
     if dot_git.exists():
         args += ["--ro-bind", str(dot_git), str(dot_git)]
-    return [*args, "--chdir", str(cwd), "--", *argv]
+    return [*args, *extra, "--chdir", str(cwd), "--", *argv]
 
 
 def wrap_agent(argv: list[str], *, worktree: Path, git_dir: Path, mounts: list[tuple[str, Path]],

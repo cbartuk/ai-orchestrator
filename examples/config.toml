@@ -18,6 +18,13 @@ allow_remote_push = false             # true kabul edilmez
 allow_deploy = false                  # true kabul edilmez
 allow_dependency_changes = false      # package.json, pyproject.toml vb. değişebilir mi?
 
+# Karar yetkisi. "delegated": Codex, onaylı ürün vizyonu içinde ürün ve teknik kararları kendisi verir, gerekirse
+# Claude'a danışır ve gerekçesini kaydeder. Ücretli servis, üretim, yıkıcı işlem, push, gerçek kimlik bilgisi ve yeni
+# ürün özelliği her durumda size sorulur.
+product_authority = "operator"        # operator | delegated
+delegated_requires = []               # Codex'e bırakılan izin türleri: NEW_DEPENDENCY, NETWORK, PERMISSION
+max_autonomy_rounds = 12              # yeni iş açabildiği ardışık yönetim turu sınırı
+
 # --- Ücretli kullanım ---
 allow_extra_usage = false             # true: ücretli ek kullanım bilerek kabul edilir
 on_overage = "stop"                   # ücretli kullanım görülürse: stop (dur ve sor) | wait (kota yenilenmesini bekle)
@@ -60,6 +67,21 @@ readonly_paths = []                   # ev dizini gizlidir; araçlar oradaysa sa
 env_passthrough = []
 command_memory_mb = 8192
 command_file_mb = 4096
+host_generated = []                   # sizin açık tuttuğunuz geliştirme sunucusunun yazdığı, git'in yok saydığı yollar
+
+# --- Araştırma ve assetler ---
+web_domains = []                      # Claude'un okuyabileceği resmi belge siteleri, örn. ["docs.expo.dev"]
+codex_web_search = "disabled"         # disabled | cached | live
+reference_skills = []                 # düz metin olarak okunabilen skill dizinleri; içlerindeki betikler çalıştırılmaz
+asset_hosts = []                      # "asset-download" işleminin erişebileceği siteler, örn. ["ambientcg.com"]
+asset_paths = []                      # indirilen assetlerin konabileceği yollar, örn. ["assets/**"]
+
+# --- Android emülatörü. Boş serial = kapalı. Modeller adb'ye erişmez; denetleyici sabit "device-*" işlemlerini yapar ---
+android_serial = ""                   # yalnızca emülatör, örn. "emulator-5554"
+android_package = ""                  # yalnızca bu uygulama kurulur ve kullanılır
+android_activity = ".MainActivity"
+android_sdk = ""                      # örn. "~/Android/Sdk"
+android_reverse_ports = []            # emülatörden bu makineye açılan portlar, örn. [8081]
 
 # --- Kurulum ---
 allow_unlocked_install = false        # true: kilit dosyasına bağlı olmayan kurulum komutuna izin ver
@@ -74,6 +96,16 @@ allowed_registries = []               # yalnızca belge/önizleme amaçlıdır; 
 #: argv = ["yarn", "install", "--immutable"]      # veya ["npm", "ci"]
 #: network = true
 #: timeout_seconds = 900
+
+# "network = true" bütün ağı açar. Daha dar seçenek: hosts = ["registry.npmjs.org"] (yalnızca bu adlara HTTPS).
+# on_change = ["package.json", "yarn.lock"] yazarsanız bu dosyalar değişince kurulum yinelenir.
+
+# Komutların erişebileceği yerel test servisleri. Adres yalnızca 127.0.0.1 olabilir; adb, SSH ve Docker portları
+# verilemez. postgres_database yazılırsa aynı sunucudaki diğer veritabanlarına bağlantı reddedilir.
+#: [[service]]
+#: id = "test-db"
+#: address = "127.0.0.1:5432"
+#: postgres_database = "app_test"
 
 # Doğrulama komutları. En az bir tane zorunludur. always = true: her görevden sonra çalışır.
 [[verification]]
@@ -97,10 +129,22 @@ always = true
 #: [[verification]]
 #: id = "coverage"
 #: argv = ["yarn", "jest", "--coverage"]
+# Yerel servis, sınırlı HTTPS, kalıcı önbellek (/run/cache/ADI) ve ortam değişkeni kullanan komutlar:
+#: [[verification]]
+#: id = "apk"
+#: argv = ["yarn", "build:apk"]
+#: services = ["test-db"]
+#: hosts = ["dl.google.com", "repo.maven.apache.org"]
+#: caches = ["gradle"]
+#: env = { GRADLE_USER_HOME = "/run/cache/gradle" }
+#: writes = ["android/**"]
+# Emülatörde duman testi: APK varsa kurar, uygulamayı açar, çökmeyi arar, ekran görüntüsü alır:
+# argv = ["android-smoke", "apk=android/app/build/outputs/apk/debug/app-debug.apk", "wait=20"] ve
+# device = "android-smoke"
 
 # Claude'un geliştirirken isteyebileceği ek komutlar. Yukarıdaki doğrulamalar ve git-status, git-diff,
 # git-log, git-show zaten vardır. Claude yalnızca {parametre} değerlerini doldurur.
-# Türler: path, int, name, commit, choice:a|b ; sonuna ? eklenirse isteğe bağlıdır.
+# Türler: path, int, decimal, name, commit, package, url, track, choice:a|b ; sonuna ? eklenirse isteğe bağlıdır.
 #: [[profile]]
 #: id = "test-file"
 #: description = "Tek bir test dosyasını çalıştır"

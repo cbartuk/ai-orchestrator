@@ -22,13 +22,15 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Callable
 
-from . import gates, sandbox, takeover
+from . import decisions, envelope, gates, sandbox, takeover
 from .adapters.base import Adapter, AgentRequest, Isolation
 from .adapters.claude import ClaudeAdapter
 from .adapters.codex import CodexAdapter
 from .errors import ApprovalError, ConfigError, LockError, OrchestratorError, StateError
+from .gateway import Gateway
+from .gateway import probe as probe_gateway
 from .gitops import Git
-from .plan import bundle_hash, make_bundle, normalise, preview
+from .plan import bundle_hash, make_bundle, normalise, plan_problems, preview
 from .policy import Config, agent_env
 from .process import is_running, terminate
 from .quota import clear_wait
@@ -53,7 +55,7 @@ _NOT_SECURITY = (
     "claude_max_turns_per_call", "worker_timeout_seconds", "review_timeout_seconds", "plan_timeout_seconds",
     "consult_codex_on_blocker", "propose_next_level", "dynamic_planning", "roadmap_trace_strict", "autonomous_risk",
     "product_acceptance", "out_of_scope", "gate", "quota_fallback_probe_initial_seconds",
-    "quota_fallback_probe_max_seconds", "allow_extra_usage", "on_overage", "codex_model", "claude_model")
+    "quota_fallback_probe_max_seconds", "product_authority", "delegated_requires", "max_autonomy_rounds", "allow_extra_usage", "on_overage", "codex_model", "claude_model")
 
 
 def security_fingerprint(config: Config) -> str:
@@ -67,13 +69,14 @@ def security_fingerprint(config: Config) -> str:
         return [str(path), str(path.resolve())]
 
     data = {k: v for k, v in asdict(config).items() if k not in _NOT_SECURITY}
-    for name in ("readonly_paths", "agent_readonly_paths"):
+    for name in ("readonly_paths", "agent_readonly_paths", "reference_skills"):
         data[name] = sorted(where(p) for p in data[name])
     for name in ("env_passthrough", "protected_paths", "allowed_paths", "allowed_generated"):
         data[name] = sorted(data[name])
     for name in ("verification", "setup", "profile"):
         data[name] = sorted(({k: v for k, v in c.items() if k not in ("description", "timeout_seconds", "always")}
                              for c in data[name]), key=lambda c: c["id"])
+    data["service"] = sorted(data["service"], key=lambda s: s["id"])
     env = agent_env()
     codex_home = Path(env.get("CODEX_HOME") or Path(env.get("HOME", "")) / ".codex")
     data["homes"] = [where(env.get("HOME", "")), where(codex_home),
@@ -83,10 +86,11 @@ def security_fingerprint(config: Config) -> str:
         data["codex_user_config"] = hashlib.sha256((codex_home / "config.toml").read_bytes()).hexdigest()
 
     work, git_dir = Path("/WORKTREE"), Path("/GIT_DIR")
-    isolation = Isolation(git_dir, [Path("/HIDDEN")], [work / "FROZEN"])
+    isolation = Isolation(git_dir, [Path("/HIDDEN")], [work / "FROZEN"], [Path("/EVIDENCE")])
     neutral = replace(config, codex_model="", claude_model="", claude_max_turns_per_call=1,
                       readonly_paths=sorted(config.readonly_paths),  # each is mounted onto itself: order has no effect
-                      agent_readonly_paths=sorted(config.agent_readonly_paths))
+                      agent_readonly_paths=sorted(config.agent_readonly_paths),
+                      reference_skills=sorted(config.reference_skills))
     data["flags"] = []
     for adapter in (CodexAdapter(neutral), ClaudeAdapter(neutral)):
         for resume, read_only in ((None, False), ("SESSION", False), (None, True)):
@@ -96,6 +100,8 @@ def security_fingerprint(config: Config) -> str:
                 "--json-schema", "--output-schema")])
     data["mounts"] = [sandbox.wrap(["x"], worktree=work, cwd=work, git_dir=git_dir, config=neutral, network=network)
                       for network in (False, True)]
+    data["mounts"] += [Gateway(c, config).argv(["x"]) + Gateway(c, config).mounts()[-3:]
+                       for c in sorted(config.setup + config.verification + config.profile, key=lambda c: c.id)]
     data["mounts"].append(sandbox.wrap_agent(["x"], worktree=work, git_dir=git_dir, hidden=isolation.hidden,
                                              frozen=isolation.frozen, mounts=[]))
     return canonical_hash(data)
@@ -124,6 +130,7 @@ def preflight(config: Config, real: bool = True, resume: bool = False, accounts:
                 accounts[adapter.name] = info["account"]
     with tempfile.TemporaryDirectory(prefix="orch-probe-") as tmp:
         sandbox.probe(config, Path(tmp))
+        probe_gateway(config, Path(tmp))
     result["sandbox"] = config.sandbox_mode
     return result
 
@@ -303,7 +310,7 @@ class Orchestrator:
         state = store.load()
         if state.status not in FINISHED or not store.next_level_file.exists():
             raise StateError("Sonraki seviye için çalışma tamamlanmış ve NEXT_LEVEL.md üretilmiş olmalı.")
-        return self.create_plan(Path(state.repo), store.next_level_file, self._config(store),
+        return self.create_plan(Path(state.repo), store.next_level_file, self._config(store, state),
                                 goal=state.goal, baseline=state.head, parent_run=run_id,
                                 overage_confirmed_by=overage_confirmed_by, sessions=state.sessions)
 
@@ -329,7 +336,80 @@ class Orchestrator:
         if not state.plan_hash:
             raise StateError("Bu çalışma için henüz geçerli bir plan yok.")
         bundle = store.read_json(store.plan_file)
-        return {"plan_hash": bundle_hash(bundle), "text": preview(bundle, state.baseline_checks)}
+        if state.pending_envelope:
+            _, config, _ = envelope.approved(store, state)
+            record = store.read_json(store.envelope_file(len(state.envelopes) + 2))
+            return {"plan_hash": canonical_hash(record), "text": envelope.preview(bundle, record, config),
+                    "amendment": True}
+        return {"plan_hash": bundle_hash(bundle), "text": preview(bundle, state.baseline_checks), "amendment": False}
+
+    def amend(self, run_id: str, config: Config, reason: str) -> dict:
+        """Propose a new version of the approved envelope for this run. Changes nothing until it is approved."""
+        store = self.store(run_id)
+        with store.lock():
+            state = store.load()
+            if state.status in FINISHED:
+                raise StateError("Çalışma tamamlanmış; yetki zarfı yalnızca süren bir çalışmada değiştirilebilir.")
+            if not reason.strip():
+                raise ConfigError("Değişikliğin gerekçesi verilmeli (--reason).")
+            parent, current, _ = envelope.approved(store, state)
+            if current.to_dict() == config.to_dict():
+                raise ConfigError("Yeni yapılandırma yürürlükteki zarfla aynı; onaylanacak bir değişiklik yok.")
+            if state.takeover and (missing := config.missing_gates()):
+                raise ConfigError(f"Eksik [[gate]] kategorileri: {', '.join(missing)}")
+            if state.plan_revision:
+                plan = self._current_plan(store, state)
+                if problems := plan_problems(plan, config, Git(Path(state.worktree)), state.head, check_evidence=False):
+                    raise ConfigError("Yürürlükteki teknik plan yeni zarfa uymuyor: " + "; ".join(problems[:5]))
+            record = envelope.proposal(state, parent, config, reason.strip()[:2000])
+            store.ensure_dirs()
+            atomic_write(store.envelope_file(record["version"]), _json(record), 0o400)
+            state.pending_envelope = canonical_hash(record)
+            store.save(state)
+            store.event("envelope_proposed", version=record["version"], hash=state.pending_envelope, parent=parent,
+                        reason=record["reason"])
+        return self.preview(run_id)
+
+    def _approve_envelope(self, store: RunStore, state: RunState, given: str, by: str) -> None:
+        """The operator accepted exactly this version. Results that it makes incomplete are checked again."""
+        version = len(state.envelopes) + 2
+        record = store.read_json(store.envelope_file(version))
+        digest = canonical_hash(record)
+        if digest != state.pending_envelope:
+            raise ApprovalError("Önerilen yetki zarfı oluşturulduktan sonra değişmiş; yeniden önerin.")
+        if len(given) < 12 or not digest.startswith(given):
+            raise ApprovalError("Verilen hash bu yetki zarfıyla eşleşmiyor.")
+        _, old, _ = envelope.approved(store, state)
+        new, now = Config.from_dict(record["config"]), iso(utcnow())
+        state.envelopes.append({"hash": digest, "version": version, "by": by, "at": now, "reason": record["reason"]})
+        state.pending_envelope = None
+
+        # What this version now allows is decided again by the architect. Every other question stays open for `answer`.
+        waiting = [r for r in state.reviews.values() if r.status == "HUMAN_REQUIRED"]
+        still_open = [q for q in state.questions if not decisions.settled(q, new)]
+        asked = [q for q in state.questions if q not in still_open] + [f"{r.title}: {r.summary}" for r in waiting]
+        state.answers.append({"questions": asked, "by": by, "at": now, "answer": (
+            f"The operator approved envelope version {version}. Reason: {record['reason']}\nIts capabilities are in force "
+            "now and are listed in the prompt. The questions above are closed; repeat one only if it still needs the "
+            "operator." + ("" if not still_open else " Still waiting for the operator, do not repeat: "
+                           + " | ".join(still_open)))})
+        state.questions, state.replan_requested = still_open, state.plan_revision > 0
+        # Gate results and the acceptance belong to the version under which they were produced.
+        state.release_ready_head = None
+        state.final = FinalState(carried=gates.carry_over(state), history=state.final.history)
+        state.autonomy_rounds, state.autonomy_mark = 0, ""
+        for review in waiting:
+            review.status, review.repair_rounds = "REPAIRING", 0
+        before = {c.id: c for c in old.verification if c.always}
+        if fresh := [c.id for c in new.verification if c.always and before.get(c.id) != c]:
+            for task in state.tasks.values():
+                if task.status in ("VERIFIED", "REVIEWED"):
+                    task.status = "IMPLEMENTED"  # its commits stay; the new checks run on the current commit
+        state.stop_reason = f"Yetki zarfı sürüm {version} onaylandı"
+        state.next_action = f"Devam: python -m orchestrator resume --run {state.run_id}"
+        state.status = "PAUSED" if state.status in ("HUMAN_REQUIRED", "BLOCKED") else state.status
+        store.save(state)
+        store.event("envelope_approved", version=version, hash=digest, by=by, recheck=fresh)
 
     def approve(self, run_id: str, plan_hash: str, approved_by: str, *, sessions_closed: bool = False,
                 no_overage: bool = False) -> dict:
@@ -341,6 +421,11 @@ class Orchestrator:
         store = self.store(run_id)
         with store.lock():
             state = store.load()
+            if state.pending_envelope:
+                if not approved_by.strip():
+                    raise ApprovalError("Onaylayan kişi belirtilmeli.")
+                self._approve_envelope(store, state, plan_hash, approved_by)
+                return self.status(run_id)
             if state.status != "WAIT_FOR_HUMAN_APPROVAL":
                 raise ApprovalError(f"Çalışma onay beklemiyor (durum: {state.status}).")
             actual = bundle_hash(store.read_json(store.plan_file))
@@ -380,7 +465,11 @@ class Orchestrator:
                 raise ApprovalError(f"Önce planı onaylayın: python -m orchestrator approve --run {run_id}")
             if state.mock and self.real:
                 raise StateError("Bu çalışma sahte modellerle oluşturuldu; gerçek modellerle sürdürülemez.")
-            config = self._config(store)
+            try:
+                config = self._config(store, state)
+            except ApprovalError:  # an approved file was changed: the runner records this and starts nothing
+                self._runner(store, state, Config(), {}).run()
+                return self.status(run_id)
             adapters = self.adapter_factory(config)
             if state.status not in FINISHED or accept_head or retry_blocked or retry_next_level:
                 accounts: dict[str, str] = {}
@@ -415,7 +504,7 @@ class Orchestrator:
         state = store.load()
         if state.plan_hash and not state.approved_plan_hash:
             raise ApprovalError("Plan onaylanmadan başlatılamaz.")
-        config = self._config(store)
+        config = self._config(store, state)
         if self.real:
             self._require(config, preflight(config, True, bool(state.sessions)), state, supervised=False)
         if store.lock().held_elsewhere():
@@ -508,6 +597,7 @@ class Orchestrator:
             asked = state.questions + [f"{r.title}: {r.summary}" for r in waiting]
             state.answers.append({"questions": asked, "answer": text.strip(), "by": by, "at": iso(utcnow())})
             state.questions = []
+            state.autonomy_rounds, state.autonomy_mark = 0, ""
             state.replan_requested = state.plan_revision > 0
             for review in waiting:
                 review.status, review.repair_rounds = "REPAIRING", 0
@@ -530,6 +620,7 @@ class Orchestrator:
                 "repo": state.repo, "worktree": state.worktree, "branch": state.branch,
                 "baseline": state.baseline_commit, "head": state.head,
                 "approved": bool(state.approved_plan_hash), "plan_hash": state.plan_hash,
+                "envelope_version": len(state.envelopes) + 1, "pending_envelope": state.pending_envelope,
                 "task_counts": counts, "tasks": {t.id: t.status for t in state.tasks.values()},
                 "reviews": {r.id: r.status for r in state.reviews.values()},
                 "waiting": {p.name: {"kind": p.kind, "pending_op": p.pending_op, "reset_at": p.reset_at,
@@ -601,7 +692,7 @@ class Orchestrator:
                 return "", ""  # merged and removed: the recorded commit is all there is to talk about
             return ("", "") if head == state.head else (f"{prefix}yeni commit {head[:12]}", accept)
         try:
-            runner = self._runner(store, state, self._config(store), {})
+            runner = self._runner(store, state, self._config(store, state), {})
             changes = runner.changed_since_finish()
             moved = runner.git.head() != state.head or runner.git.is_dirty()
         except (OrchestratorError, OSError, KeyError) as exc:
@@ -646,7 +737,10 @@ class Orchestrator:
         for session in state.sessions.values():
             session.owned, session.confirmed_by, session.released_at = True, by, None
 
-    def _config(self, store: RunStore) -> Config:
+    def _config(self, store: RunStore, state: RunState) -> Config:
+        """The approved configuration; before the first approval the one the run was created with."""
+        if state.approved_plan_hash:
+            return envelope.approved(store, state)[1]
         return Config.from_dict(store.read_json(store.config_file))
 
     def _runner(self, store, state, config, adapters, **limits) -> Runner:
@@ -657,6 +751,7 @@ class Orchestrator:
     def _retry_blocked(store: RunStore, state: RunState) -> None:
         state.op_failures.clear()
         state.op_feedback.clear()
+        state.autonomy_rounds, state.autonomy_mark = 0, ""
         if not state.release_ready_head:  # a new bounded series of quality cycles
             state.final = FinalState(carried=gates.carry_over(state), history=state.final.history)
             state.finished_ignored = None
@@ -664,7 +759,10 @@ class Orchestrator:
             if review.status in ("FAILED", "HUMAN_REQUIRED"):
                 review.status, review.repair_rounds = "REPAIRING", 0
         for task in state.tasks.values():
-            if task.status == "BLOCKED":
+            if task.status == "BLOCKED" and task.held:  # finished work: look at the evidence again
+                task.status, task.held, task.blocker, task.replans = "IMPLEMENTED", False, None, 0
+                store.event("retry_blocked", task=task.id)
+            elif task.status == "BLOCKED":
                 task.status = "NEEDS_REPAIR" if task.commits else "PENDING"
                 task.repairing = bool(task.commits)
                 task.attempts, task.consulted, task.no_change_claims = 0, False, 0

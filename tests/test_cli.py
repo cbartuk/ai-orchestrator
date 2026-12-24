@@ -53,7 +53,7 @@ import json, os, pathlib, re, sys, time
 here = pathlib.Path(__file__).parent
 a = sys.argv[1:]
 if a == ["--version"]: print("fake (Claude Code)"); sys.exit()
-if a == ["--help"]: print("--print --output-format stream-json --verbose --restricted --strict-mcp-config --no-chrome --disable-slash-commands --permission-mode dontAsk --tools --allowedTools --disallowedTools --settings --json-schema --model --resume --fork-session"); sys.exit()
+if a == ["--help"]: print("--print --output-format stream-json --verbose --restricted --strict-mcp-config --no-chrome --disable-slash-commands --permission-mode dontAsk --tools --allowedTools --disallowedTools --settings --add-dir --json-schema --model --resume --fork-session"); sys.exit()
 if a == ["-p", "--max-turns", "invalid"]: print("error: option '--max-turns <turns>' argument 'invalid' is invalid"); sys.exit(1)
 if a[:2] == ["auth", "status"]: print(json.dumps({"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty"})); sys.exit()
 prompt = sys.stdin.read()

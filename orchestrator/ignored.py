@@ -57,12 +57,13 @@ def deviations(git: Git, config: Config, known: dict[str, str]) -> dict[str, str
             **{p: "silinmiş" for p in known if p not in current}}
 
 
-def quarantine_new(git: Git, before: list[str], quarantine: Path, label: str) -> list[str]:
+def quarantine_new(git: Git, config: Config, before: list[str], quarantine: Path, label: str) -> list[str]:
     """The worker has no command tools, so every ignored file that appears during its call was written by
-    hand, even inside an otherwise allowed output directory."""
+    hand, even inside an otherwise allowed output directory. host_generated belongs to the operator's running
+    development servers; the worker has no write permission there."""
     known, moved = set(before), []
     for path in git.ignored():
-        if path not in known:
+        if path not in known and not any(matches(path, g) for g in config.host_generated):
             target = quarantine / label / path
             target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             shutil.move(git.path / path, target)

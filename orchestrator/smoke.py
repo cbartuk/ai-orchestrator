@@ -26,7 +26,7 @@ LIMITS = {
               "sınırlıdır (iç içe sandbox bu sistemde AppArmor nedeniyle çalışmıyor).",
               "Süreç, giriş ve oturum dosyaları için CODEX_HOME dizinine ve sağlayıcı ağına erişir."],
     "claude": ["Sürecin ağı açıktır (sağlayıcıya erişim için); yerel ağ servisleri süreçten erişilebilir kalır, fakat "
-               "ağ kullanan bir aracı yoktur.",
+               "ağ kullanan tek aracı web_domains ile sınırlanan WebFetch'tir (tanımlı değilse o da yoktur).",
                "Giriş bilgisi ve ayarlar için Claude yapılandırma dizini sürece görünür; başka projelerin oturumları "
                "gizlidir."],
 }

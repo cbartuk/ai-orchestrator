@@ -54,6 +54,9 @@ def build_report(store: RunStore, st: RunState, plan: dict) -> str:
            f"- **Yayına hazırlık:** {_readiness(st)}",
            f"- **Sonraki seviye önerisi:** {NEXT_TR[st.next_level_status]} (`{st.next_level_status}`)",
            f"- **Teknik plan revizyonu:** {st.plan_revision}",
+           f"- **Yetki zarfı:** sürüm {len(st.envelopes) + 1}" + (
+               f", {_local(st.envelopes[-1]['at'])} tarihinde {st.envelopes[-1]['by']} onayladı" if st.envelopes else "")
+           + (" — yeni sürüm ONAYINIZI BEKLİYOR" if st.pending_envelope else ""),
            f"- **Yalıtım:** {st.isolation or 'henüz çalışmadı'}"]
     human = st.status in ("HUMAN_REQUIRED", "BLOCKED", "WAIT_FOR_HUMAN_APPROVAL")
     out.append("- **İnsan incelemesi:** " + ("ŞİMDİ GEREKLİ" if human else
@@ -125,6 +128,7 @@ def build_report(store: RunStore, st: RunState, plan: dict) -> str:
     else:
         out.append("Çalıştırılan kontrol yok.")
 
+    out += _device(store, st)
     out += ["", "## Commitler ve değişen dosyalar"]
     try:
         git = Git(Path(st.worktree))
@@ -158,7 +162,7 @@ def build_report(store: RunStore, st: RunState, plan: dict) -> str:
              "plan_rejected": "Reddedilen plan", "review_invalid": "Geçersiz inceleme",
              "internal_error": "İç hata", "interrupted_work": "Yarıda kalan çalışma",
              "command_refused": "Reddedilen komut isteği", "hidden_files": "Karantinaya alınan dosyalar",
-             "decisions_rejected": "Reddedilen yönetim kararı", "result_recovered": "Kurtarılan yanıt",
+             "decisions_rejected": "Reddedilen yönetim kararı", "device": "Emülatör", "result_recovered": "Kurtarılan yanıt",
              "orphan_terminated": "Sonlandırılan sahipsiz süreç", "acceptance_invalid": "Geçersiz nihai değerlendirme",
              "audit_invalid": "Tamamlanamayan kalite taraması", "no_progress": "İlerlemeyen kalite döngüsü",
              "next_level_failed": "Üretilemeyen sonraki seviye önerisi"}
@@ -234,6 +238,21 @@ def _revisions(store: RunStore, st: RunState) -> list[str]:
             f"{', '.join(d['type'] + ' ' + d['decision_id'] for d in r['decisions'])} — {_cell('; '.join(r['problems']))[:400]}"
             for r in st.rejected_decisions]
     return ["", "## Yönetim kararları", *out] if out else []
+
+
+def _device(store: RunStore, st: RunState) -> list[str]:
+    """Screenshots, newest last; the pictures are embedded for viewers that show them."""
+    out = []
+    for e in st.evidence[-40:]:
+        path = store.evidence / e["file"]
+        if path.is_file():
+            out.append(f"- {_local(e['at'])} {e['task'] or 'nihai kontrol'} @ `{e['head'][:12]}`: `{path}`")
+    if not out:
+        return []
+    shown = [e for e in st.evidence if (store.evidence / e["file"]).is_file()][-6:]
+    return ["", "## Emülatör kanıtları", "", f"{len(st.evidence)} ekran görüntüsü (son {len(out)} tanesi). Bir görüntü, "
+            "alındığı anda çalışan koda aittir; commit sonradan değişmiş olabilir.", "", *out, "",
+            *(f"![{_cell(e['file'])}]({store.evidence.name}/{e['file']})" for e in shown)]
 
 
 def write_report(store: RunStore, state: RunState, plan: dict) -> Path:

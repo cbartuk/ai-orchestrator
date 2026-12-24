@@ -116,7 +116,7 @@ class _Script:
 
         def decide(did, task, why):
             return {"decision_id": did, "type": "ADD_TASK", "rationale": why, "evidence": "git diff",
-                    "task_ids": [], "tasks": [task], "order": [], "evidence_paths": []}
+                    "task_ids": [], "tasks": [task], "order": [], "evidence_paths": [], "human_category": "NONE"}
         if request.op == "reconcile":
             return _codex(AgentRequest("plan", "", request.cwd, "plan", 0, request.log_base))
         revision = int(m[1]) if (m := re.search(r"base_revision must be (\d+)", request.prompt)) else 0

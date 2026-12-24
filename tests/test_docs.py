@@ -84,12 +84,12 @@ class Example(unittest.TestCase):
                     self.assertTrue(getattr(config, f.name))
                 else:
                     self.assertEqual(getattr(config, f.name), getattr(defaults, f.name))
-                    if f.name not in ("setup", "profile"):
+                    if f.name not in ("setup", "profile", "service"):
                         self.assertRegex(EXAMPLE, rf"(?m)^(# )?{f.name} = ")
 
     def test_commented_examples_are_valid(self):
         config = Config.from_dict(tomllib.loads(re.sub(r"(?m)^#: ?", "", EXAMPLE)))
-        self.assertEqual([len(config.setup), len(config.verification), len(config.profile), len(config.gate)], [1, 5, 2, 3])
+        self.assertEqual([len(config.setup), len(config.verification), len(config.profile), len(config.gate)], [1, 6, 2, 3])
         for category in GATE_CATEGORIES:
             self.assertIn(category, EXAMPLE)
 

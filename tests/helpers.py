@@ -103,7 +103,7 @@ def accept(request: AgentRequest, verdict="ACCEPT", **extra):
 def decision(did, kind, tasks=(), targets=(), **extra):
     return {"decision_id": did, "type": kind, "rationale": "why", "evidence": "seen", "task_ids": list(targets),
             "tasks": [{"milestone_id": "M1", "milestone_title": "ms", "requirement_ids": [], "requires": [], **t}
-                      for t in tasks], "order": [], "evidence_paths": [], **extra}
+                      for t in tasks], "order": [], "evidence_paths": [], "human_category": "NONE", **extra}
 
 
 def failure(kind, reset=None, message="err", **extra):

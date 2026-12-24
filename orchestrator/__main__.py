@@ -73,7 +73,10 @@ def _parser() -> argparse.ArgumentParser:
                    help="önceki karar kayıtları; yinelenebilir")
     p.add_argument("--baseline", metavar="COMMIT", help="HEAD yerine kullanılacak commit")
     add("show", "Planı veya devralma önizlemesini ve hash değerini göster")
-    p = add("approve", "Planı veya yetki zarfını insan olarak onayla")
+    p = add("amend", "Süren çalışma için yetki zarfının yeni sürümünü öner; onaylanana kadar hiçbir şey değişmez")
+    p.add_argument("--config", type=Path, required=True, help="yeni sürümün tam yapılandırması")
+    p.add_argument("--reason", required=True)
+    p = add("approve", "Planı, yetki zarfını veya zarfın önerilen yeni sürümünü insan olarak onayla")
     p.add_argument("--hash", help="etkileşimsiz onay için 'show' çıktısındaki hash (en az 12 karakter)")
     closed(p)
     overage(p)
@@ -143,6 +146,8 @@ def _print_status(s: dict) -> None:
              f"süreklilik {'görüldü' if own['verified'] else 'henüz kanıtlanmadı'}")
     if s["gates"]:
         _say("Kapılar : " + ", ".join(f"{k}={v}" for k, v in s["gates"].items()))
+    if s["pending_envelope"]:
+        _say(f"Onay    : yetki zarfının yeni sürümü bekliyor (şu anki sürüm {s['envelope_version']}); 'show' ile inceleyin")
     for question in s["questions"]:
         _say(f"Soru    : {question}")
     if s["mock"]:
@@ -161,9 +166,10 @@ def _approve(orch: Orchestrator, args: argparse.Namespace) -> int:
         _say(f"\nPlan hash: {shown['plan_hash']}")
         if not sys.stdin.isatty():
             raise ApprovalError("Etkileşimsiz ortamda --hash gerekir.")
-        _say(f"\nBu onayla şunları da doğrularsınız:\n  - {OVERAGE.split(' ve --')[0]}.")
-        if takeover:
-            _say(f"  - {CLOSED.split(' ve --')[0]}.")
+        if not shown["amendment"]:
+            _say(f"\nBu onayla şunları da doğrularsınız:\n  - {OVERAGE.split(' ve --')[0]}.")
+            if takeover:
+                _say(f"  - {CLOSED.split(' ve --')[0]}.")
         if input("Onaylamak için 'onaylıyorum' yazın: ").strip().lower() not in ("onaylıyorum", "onayliyorum"):
             _say("Onaylanmadı.")
             return 1
@@ -256,6 +262,9 @@ def _dispatch(args: argparse.Namespace) -> int:
     elif cmd == "show":
         shown = orch.preview(args.run)
         _say(f"{shown['text']}\n\nPlan hash: {shown['plan_hash']}")
+    elif cmd == "amend":
+        shown = orch.amend(args.run, load_config(args.config), args.reason)
+        _say(f"{shown['text']}\n\nZarf hash: {shown['plan_hash']}\nOnay: python -m orchestrator approve --run {args.run}")
     elif cmd == "approve":
         return _approve(orch, args)
     elif cmd in ("run", "resume"):

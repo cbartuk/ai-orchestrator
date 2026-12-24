@@ -132,7 +132,7 @@ def bundle_hash(bundle: dict) -> str:
 def envelope_lines(bundle: dict) -> list[str]:
     """What the operator authorises. The technical plan may change inside it, the envelope may not."""
     config = Config.from_dict(bundle["config"])
-    lines = ["YETKİ ZARFI (onaydan sonra değişmez; Codex teknik planı yalnızca bunun içinde değiştirebilir)",
+    lines = ["YETKİ ZARFI (yalnızca sizin yeni bir onayınızla değişir; Codex teknik planı yalnızca bunun içinde değiştirebilir)",
              f"  Yol haritası SHA-256: {bundle['roadmap_sha256']}",
              f"  Ürün hedefi: {bundle['goal'].strip()[:500] or '(verilmedi: yalnızca yol haritası)'}"]
     lines += [f"  Kabul ölçütü P{n}: {c}" for n, c in enumerate(config.product_acceptance, 1)]
@@ -142,11 +142,27 @@ def envelope_lines(bundle: dict) -> list[str]:
               "CI ve gizli dosyalar her zaman korunur)",
               f"  Özerk risk sınırı: {config.autonomous_risk} | dinamik planlama: "
               f"{'açık' if config.dynamic_planning else 'kapalı'}",
-              f"  Bağımlılık değişikliği: {'izinli' if config.allow_dependency_changes else 'yasak'} | ağ: yalnızca "
-              "[[setup]] network=true komutları | kayıt defterleri: "
+              f"  Bağımlılık değişikliği: {'izinli' if config.allow_dependency_changes else 'yasak'} | sınırsız ağ: "
+              f"{', '.join(c.id for c in config.setup if c.network) or 'yok'} | kayıt defterleri: "
               f"{', '.join(config.allowed_registries) or 'paket yöneticisi varsayılanı'}",
               f"  Model süreçleri: agent_isolation={config.agent_isolation} | test sandbox'ı: {config.sandbox_mode}",
-              "  Yalnızca insanın yapabileceği işler: " + "; ".join(HUMAN_ONLY.values())]
+              "  Ürün ve teknik kararlar: " + ("Codex'e devredildi (mevcut vizyon içinde)"
+                                               if config.product_authority == "delegated" else "operatörde"),
+              "  Yalnızca insanın yapabileceği işler: " + "; ".join(
+                  v for k, v in HUMAN_ONLY.items() if k not in config.delegated_requires)]
+    lines += [f"  Yerel servis {s.id}: {s.address}" + (f", yalnızca {s.postgres_database} veritabanı"
+                                                       if s.postgres_database else "") for s in config.service]
+    lines += [f"  Dar ağ izni {c.id}: " + ", ".join([*c.hosts, *(f"servis {s}" for s in c.services)])
+              for c in config.setup + config.verification + config.profile if c.hosts or c.services]
+    if config.web_domains or config.codex_web_search != "disabled":
+        lines.append(f"  Belge araştırması: Claude WebFetch {', '.join(config.web_domains) or 'kapalı'} | Codex web "
+                     f"araması: {config.codex_web_search}")
+    if config.asset_hosts:
+        lines.append(f"  Ücretsiz asset indirme: {', '.join(config.asset_hosts)} → {', '.join(config.asset_paths)} "
+                     "(lisans sayfası denetlenir, köken kaydı yazılır)")
+    if config.android_serial:
+        lines.append(f"  Android: yalnızca {config.android_serial} üzerinde {config.android_package}; adb kabuğu modellere "
+                     "verilmez, denetleyici sabit eylemler çalıştırır")
     for command in config.profile:
         lines.append(f"  Komut profili {command.id}: {command.argv} parametreler={command.params}")
     if config.gate:

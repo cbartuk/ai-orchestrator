@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import random
+import socket
 import threading
 import time
 import traceback
@@ -11,10 +12,12 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable
 
-from . import broker, decisions, gates, ignored, ledger, prompts, quota
+from . import broker, decisions, envelope, gates, ignored, ledger, prompts, quota
 from .adapters.base import Adapter, AgentRequest, AgentResult, Isolation
+from .android import Device
 from .errors import (ApprovalError, Interrupted, LockError, NeedsHuman, OrchestratorError,
                      PolicyError, StateError)
+from .gateway import Gateway, cache_dir
 from .gitops import Git
 from .plan import bundle_hash, make_bundle, normalise, plan_problems, untraced_lines
 from .policy import RISKS, Command, Config, command_env, command_limits, matches, path_violation
@@ -31,6 +34,8 @@ WAIT_KINDS = (quota.QUOTA, quota.TRANSIENT)
 RETRYABLE = (quota.PROTOCOL, quota.TIMEOUT, quota.TURN_LIMIT)
 MAX_CONTINUATIONS = 20
 MAX_REQUESTS = 10
+MAX_IMAGES = 6
+SERVICE_WAIT = 120                       # seconds to wait for a local service that does not answer
 HIDDEN_ACTION = ("Dosyaları inceleyip eski haline getirin, sonra: python -m orchestrator resume --run {run} . Kapıların ve "
                  "kabulün yeniden yapılması için: python -m orchestrator resume --run {run} --retry-blocked")
 EXCERPT = 4000
@@ -70,6 +75,7 @@ class Runner:
         self._halt = ""                      # reason to stop once the current result is applied
         self._journal: Path | None = None    # result file to drop once its effects are saved
         self._passed: dict[tuple[str, str], dict] = {}   # (tree, check id) -> passing result
+        self.envelope_hash = state.approved_plan_hash
         for name in ("codex", "claude"):
             state.providers.setdefault(name, ProviderState(name))
 
@@ -215,7 +221,7 @@ class Runner:
         st = self.state
         number = st.plan_revision + 1
         record = {"revision": number, "parent": st.plan_revision, "parent_hash": st.plan_revision_hash,
-                  "envelope_hash": st.approved_plan_hash, "decisions": accepted, "plan": plan}
+                  "envelope_hash": self.envelope_hash, "decisions": accepted, "plan": plan}
         self.store.ensure_dirs()
         atomic_write(self.store.revisions / f"{number:04d}.json", _dump(record), 0o400)
         st.plan_revision, st.plan_revision_hash = number, canonical_hash(record)
@@ -241,6 +247,7 @@ class Runner:
             if check["returncode"] != 0:
                 raise NeedsHuman(f"Kurulum komutu başarısız: {command.id} "
                                  f"(kod {check['returncode']}). Log: {check['log']}")
+            st.installed[command.id] = self._setup_key(command)
         if self.git.is_dirty():
             raise NeedsHuman("Kurulum komutları izlenen/ignore edilmemiş dosyaları değiştirdi. "
                              ".gitignore dosyasını veya [[setup]] komutunu düzeltin.")
@@ -259,15 +266,11 @@ class Runner:
     def load_approved_plan(self) -> None:
         """Re-checked before every operation: the plan must be byte-for-byte what was approved."""
         st = self.state
-        if not st.approved_plan_hash:
-            raise ApprovalError("Plan henüz bir insan tarafından onaylanmadı.")
+        self.envelope_hash, self.config, known = envelope.approved(self.store, st)
         bundle = self.store.read_json(self.store.plan_file)
-        if bundle_hash(bundle) != st.approved_plan_hash:
-            raise ApprovalError("Onaylanan plan değişmiş; yeni bir plan ve onay gerekir.")
         if (bundle["worktree"], bundle["repo"], bundle["branch"], bundle["baseline_commit"]) != \
                 (st.worktree, st.repo, st.branch, st.baseline_commit):
             raise StateError("Durum dosyası onaylanan planla uyuşmuyor.")
-        self.config = Config.from_dict(bundle["config"])
         if st.plan_revision == 0 and bundle["plan"]:
             st.plan_revision = 1  # the plan the human saw is the first revision
         if st.plan_revision == 0:
@@ -276,7 +279,7 @@ class Runner:
             self._use_plan(normalise(bundle["plan"]))
             return
         record = self.store.read_json(self.store.revisions / f"{st.plan_revision:04d}.json")
-        if canonical_hash(record) != st.plan_revision_hash or record["envelope_hash"] != st.approved_plan_hash:
+        if canonical_hash(record) != st.plan_revision_hash or record["envelope_hash"] not in known:
             raise ApprovalError("Teknik plan revizyonu denetleyici dışında değişmiş; çalışma durduruldu.")
         self._use_plan(record["plan"])
 
@@ -337,7 +340,7 @@ class Runner:
             self._drop_readiness()
             raise StateError(f"Worktree HEAD ({head[:12]}) kayıtlı durumla ({st.head[:12]}) uyuşmuyor. "
                              "Bilinçli elle commit için: resume --accept-head")
-        elif flight and flight["op"] in ("verify", "command", "gate"):
+        elif flight and flight["op"] in ("verify", "command", "gate", "setup", "baseline"):
             # Drop files generated by the killed command.
             self.git.restore(st.partial["tree"] if st.partial else self.git.tree_of(st.head))
         elif flight and flight["op"] == "implement":
@@ -346,8 +349,6 @@ class Runner:
             self._capture_partial(flight["task_id"])
             self._log("interrupted_work", "Yarıda kalan çalışma bulundu; görev kaldığı yerden sürecek",
                       task=flight["task_id"], partial=bool(st.partial))
-        elif flight and flight["op"] in ("setup", "baseline"):
-            self.git.restore(self.git.tree_of(st.head))
         if flight and flight.get("provider"):
             self._recover_result(flight)
         st.inflight = None
@@ -355,6 +356,12 @@ class Runner:
             if not st.unapplied or path.stem != st.unapplied["action"]:
                 path.unlink()  # its effects were saved just before a crash
         tree, clean = self.git.snapshot(), self.git.tree_of(st.head)
+        if tree == clean and st.partial and st.partial["tree"] != clean:
+            known = {t.archived_ref for t in st.tasks.values()}
+            refs = self.git.refs(f"refs/orchestrator/{st.run_id}/")
+            if any(t == st.partial["tree"] and ref not in known for ref, t in refs.items()):
+                tree = st.partial["tree"]  # stopped while archiving it, before the state knew the reference
+                self.git.restore(tree)
         if tree == clean:
             if st.partial:
                 task = st.tasks[st.partial["task_id"]]
@@ -534,7 +541,9 @@ class Runner:
             if review.status == "REVIEW_PENDING":
                 steps.append(("codex", lambda r=review: self._review(r)))
                 break
-        if st.replan_requested and self.config.dynamic_planning:
+        if asked := next((c for c in st.consults if c["status"] == "OPEN"), None):
+            steps.append(("claude", lambda c=asked: self._consult(c)))
+        elif st.replan_requested and self.config.dynamic_planning:
             steps.append(("codex", self._replan))
         for wanted in ("IMPLEMENTING", "NEEDS_REPAIR", "PENDING"):
             ready = [t for t in order if st.tasks[t].status == wanted and owner in (None, t)
@@ -552,7 +561,18 @@ class Runner:
             if not steps and self._goal_reached() and self.config.propose_next_level \
                     and st.next_level_status == "NOT_STARTED":
                 steps.append(("codex", self._next_level))
+        elif not steps and self._may_advance():
+            steps.append(("codex", lambda: self._replan(advance=True)))
         return steps
+
+    def _delegated(self) -> bool:
+        return self.config.product_authority == "delegated" and self.config.dynamic_planning
+
+    def _may_advance(self) -> bool:
+        """Nothing is runnable but the roadmap is open: ask the delegated architect once per plan and commit."""
+        st = self.state
+        return self._delegated() and st.plan_revision > 0 and st.autonomy_rounds < self.config.max_autonomy_rounds \
+            and st.autonomy_mark != f"{st.head}:{st.plan_revision}"
 
     def _roadmap_open(self) -> list[str]:
         """Why the roadmap is not complete; empty = ROADMAP_COMPLETE."""
@@ -601,6 +621,7 @@ class Runner:
         st.next_action = ""
 
     def _finish(self) -> None:
+        self._show_app()
         st, resume = self.state, f"python -m orchestrator resume --run {self.state.run_id}"
         if problems := self._roadmap_open():
             human = st.questions or any(r.status == "HUMAN_REQUIRED" for r in st.reviews.values()) \
@@ -611,8 +632,9 @@ class Runner:
             if st.questions:
                 st.next_action = f'Yanıtlayın: python -m orchestrator answer --run {st.run_id} --text "..."'
             elif any(t.needs_permission and t.status == "BLOCKED" for t in st.tasks.values()):
-                st.next_action = ("İzin yetki zarfını değiştirir: komut profilini yapılandırmaya ekleyip yeni bir "
-                                  "çalışma başlatın ya da izinsiz sürdürmek için: " + resume + " --retry-blocked")
+                st.next_action = ("İzin yetki zarfını değiştirir: komut profilini yapılandırmaya ekleyip önerin (python "
+                                  f"-m orchestrator amend --run {st.run_id} --config CONFIG --reason ...) ya da izinsiz "
+                                  "sürdürün: " + resume + " --retry-blocked")
             return
         st.finished_at = st.finished_at or iso(self.clock.now())
         if not self.config.gate:
@@ -657,7 +679,8 @@ class Runner:
         return self.state.op_failures[op]
 
     def _call(self, provider: str, op: str, prompt: str, schema: str, timeout: float,
-              task_id: str | None = None, resume: str | None = None, read_only: bool = False) -> AgentResult:
+              task_id: str | None = None, resume: str | None = None, read_only: bool = False,
+              images: list[Path] | None = None) -> AgentResult:
         if replayed := self._replay(op):
             return replayed
         st, ps = self.state, self.state.providers[provider]
@@ -678,14 +701,14 @@ class Runner:
                 return AgentResult(error=quota.ErrorInfo(quota.QUOTA, str(exc)))
         try:
             return self._call_provider(provider, op, prompt, schema, timeout, task_id, resume, fork, read_only,
-                                       session)
+                                       session, images)
         finally:
             if probe:
                 probe.__exit__()
 
     def _call_provider(self, provider: str, op: str, prompt: str, schema: str, timeout: float,
                        task_id: str | None, resume: str | None, fork: bool, read_only: bool,
-                       session: SessionState | None) -> AgentResult:
+                       session: SessionState | None, images: list[Path] | None = None) -> AgentResult:
         st, ps = self.state, self.state.providers[provider]
         base = self._log_base(f"{provider}-{op}")
         atomic_write(self.store.handoffs / f"{base.name}.md", redact(prompt))
@@ -705,8 +728,9 @@ class Runner:
         worktree = Path(st.worktree)
         request = AgentRequest(
             op.split(":")[0], prompt, worktree, schema, timeout, base, resume, fork, read_only,
-            Isolation(self.git.common_dir(), [Path(st.repo), self.store.dir.parent],
-                      [worktree / p for p in ignored.generated(self.git, self.config) if (worktree / p).is_dir()]),
+            Isolation(self.git.common_dir(), [Path(st.repo), self.store.dir.parent], self._read_only_paths(),
+                      [self.store.evidence] if self.config.android_serial else []),
+            images or [],
             on_session=self._session_seen(provider, flight, resume, fork),
             on_spawn=lambda identity: self._flight(proc=identity),
             on_compaction=lambda: self._compacted(provider))
@@ -731,7 +755,9 @@ class Runner:
             st.unapplied = None  # cleared on disk by the save that contains the effects
         if self.git.head() != st.head or self.git.branch() != st.branch:
             raise StateError(f"{provider} çağrısı sırasında Git HEAD/dal değişti.")
-        if before is not None and (self.git.snapshot() != before or set(self.git.ignored()) - set(hidden_before)):
+        if before is not None and (self.git.snapshot() != before or any(
+                not any(matches(p, g) for g in self.config.host_generated)  # written by the operator's own servers
+                for p in set(self.git.ignored()) - set(hidden_before))):
             raise PolicyError(f"Salt okunur {provider.capitalize()} çağrısı sırasında worktree değişti.")
         for key, value in result.usage.items():
             ps.usage[key] = ps.usage.get(key, 0) + value
@@ -774,8 +800,23 @@ class Runner:
         self._save_keeping(pending if outcome and outcome.error is None else None)
         return result
 
+    def _read_only_paths(self) -> list[Path]:
+        """Inside the worktree: generated output, and the protected files as far as they exist."""
+        root = Path(self.state.worktree)
+        found = {p for p in ignored.generated(self.git, self.config) if (root / p).is_dir()}
+        tracked: list[str] | None = None
+        for pattern in [*self.config.protected_paths, *self.config.host_generated]:
+            base = pattern.removesuffix("/**").rstrip("/")
+            if not any(c in base for c in "*?["):
+                found |= {base} if (root / base).exists() else set()
+                continue
+            if tracked is None:
+                tracked = self.git.run("ls-files", "-z").split("\0")
+            found |= {p for p in tracked if p and matches(p, pattern) and (root / p).exists()}
+        return [root / p for p in sorted(found)]
+
     def _quarantine(self, flight: dict) -> list[str]:
-        moved = ignored.quarantine_new(self.git, flight.get("ignored", []), self.store.quarantine, flight["action"])
+        moved = ignored.quarantine_new(self.git, self.config, flight.get("ignored", []), self.store.quarantine, flight["action"])
         if moved:
             self._log("hidden_files", f"{flight['task_id']}: ignore edilen dosyalar karantinaya alındı",
                       task=flight["task_id"], paths=moved)
@@ -863,6 +904,7 @@ class Runner:
 
     def _implement(self, tid: str) -> None:
         st, task, spec = self.state, self.state.tasks[tid], self.specs[tid]
+        self._restore_archive(tid)
         task.status = "IMPLEMENTING"
         self._status("IMPLEMENTING")
         self._save()
@@ -924,9 +966,13 @@ class Runner:
                                       "without finishing the task.")
         elif data["status"] == "NEEDS_PERMISSION":
             task.needs_permission = redact(data["permission_request"].strip() or task.worker_summary)[:1000]
-            self._archive(tid)
-            task.blocker = f"Onaylı profillerde olmayan bir işlem gerekiyor: {task.needs_permission}"
-            self._block(tid)
+            reason = f"Onaylı profillerde olmayan bir işlem gerekiyor: {task.needs_permission}"
+            if self._delegated():
+                self._give_up(tid, reason)  # the architect may know another way before the operator is asked
+            else:
+                self._archive(tid)
+                task.blocker = reason
+                self._block(tid)
         elif data["status"] == "BLOCKED":
             self._give_up(tid, f"Worker BLOCKED: {task.worker_summary}")
         elif bad := sorted(set(result.denials) - {"Read", "Glob", "Grep"}):
@@ -953,6 +999,8 @@ class Runner:
         root = Path(self.state.worktree).resolve()
         if reason := path_violation(path, spec["allowed_paths"], self.config, self._roadmap_path()):
             return reason
+        if any(matches(path, p) for p in self.config.protected_paths):
+            return "operatör tarafından korunan yol"  # also one that a command profile may write
         if not (root / path).parent.resolve().is_relative_to(root):
             return "sembolik bağ worktree dışına çıkıyor"
         return "normal dosya değil" if (root / path).is_dir() and not (root / path).is_symlink() else None
@@ -972,6 +1020,10 @@ class Runner:
             for path in deletes:
                 (root / path).unlink(missing_ok=True)
             for move in moves:
+                # Again: an earlier move can have put a symbolic link into this path.
+                for path in move.values():
+                    if reason := self._refused(path, spec):
+                        return f"files_to_move refused: {path}: {reason}"
                 (root / move["target"]).parent.mkdir(parents=True, exist_ok=True)
                 os.rename(root / move["source"], root / move["target"])
         except OSError as exc:
@@ -982,7 +1034,7 @@ class Runner:
         """Broker round: run what the worker asked for and keep the answer for its next call."""
         st, task, spec = self.state, self.state.tasks[tid], self.specs[tid]
         self._status("IMPLEMENTING")
-        root, parts = Path(st.worktree), []
+        root, parts, broken = Path(st.worktree), [], None   # broken: why dependencies are missing; None = not checked
         for number, request in enumerate(task.pending_requests):
             if number == MAX_REQUESTS:
                 parts.append(f"Only {MAX_REQUESTS} commands run per answer; the rest was ignored.")
@@ -995,8 +1047,17 @@ class Runner:
                 self._log("command_refused", f"{tid}: komut reddedildi: {exc}", task=tid, request=label[:500])
                 parts.append(f"{label}\nREFUSED: {exc}")
                 continue
-            before = self._work_tree()
+            before = self.git.snapshot()  # with the output that an earlier command of this answer left
+            installs = self._installs(command)
+            if not installs and not command.device and command.id not in broker.GIT:
+                broken = self._sync_setup() if broken is None else broken
+                if broken:
+                    parts.append(f"{label}\nNOT RUN: {broken}")
+                    continue
             check = self._execute(command, "command", tid)
+            broken = None if installs else broken
+            for setup in installs:  # node_modules now belongs to the changed files, or to nothing known
+                st.installed[setup.id] = "" if check["returncode"] else self._setup_key(setup)
             notes = self._settle(before, command, f"{tid}-{task.command_rounds}", spec["allowed_paths"])
             self._log("command", f"{tid}: {command.id} → {check['returncode']}", task=tid, id=command.id,
                       argv=command.argv, returncode=check["returncode"], log=check["log"])
@@ -1006,6 +1067,39 @@ class Runner:
         self._capture_partial(tid)
         task.pending_requests = []
         task.command_results += "<command_results>\n" + "\n\n".join(parts) + "\n</command_results>"
+
+    # --- installed dependencies --------------------------------------------------------------
+
+    def _setup_key(self, command: Command, commit: str = "") -> str:
+        """Fingerprint of the files (lock file, manifests) that a setup command was run for."""
+        root = Path(self.state.worktree)
+        return canonical_hash({p: self.git.read(commit, p) if commit else (
+            (root / p).read_text(encoding="utf-8", errors="replace") if (root / p).is_file() else "")
+            for p in command.on_change})
+
+    def _installs(self, command: Command) -> list[Command]:
+        return [s for s in self.config.setup if set(s.on_change) & set(command.writes)]
+
+    def _sync_setup(self) -> str:
+        """Repeat a setup command whose input files changed since. Returns why it failed; empty = in order."""
+        st = self.state
+        for command in self.config.setup:
+            if not command.on_change:
+                continue
+            wanted = self._setup_key(command)
+            if command.id not in st.installed:  # installed before this was recorded: it was run on the baseline
+                st.installed[command.id] = self._setup_key(command, st.baseline_commit)
+            if st.installed[command.id] == wanted:
+                continue
+            self._log("setup", f"Bağımlılıklar değişti, yeniden kuruluyor: {command.id}", command=command.argv)
+            st.installed[command.id] = ""
+            before = self.git.snapshot()
+            check = self._execute(command, "setup")
+            self._settle(before, command, f"setup-{command.id}")
+            if check["returncode"]:
+                return f"setup command {command.id} failed with exit code {check['returncode']}:\n{check['excerpt']}"
+            st.installed[command.id] = wanted
+        return ""
 
     def _work_tree(self) -> str:
         return self.state.partial["tree"] if self.state.partial else self.git.tree_of(self.state.head)
@@ -1069,11 +1163,39 @@ class Runner:
         clean, tree = self.git.tree_of(st.head), self.git.snapshot()
         if tree != clean:
             commit = self.git.commit_tree(tree, st.head, f"Archived unfinished work: {tid}\n")
-            task.archived_ref = f"refs/orchestrator/{st.run_id}/{tid}-{task.total_attempts}"
+            name, taken, n = f"refs/orchestrator/{st.run_id}/{tid}-", self.git.refs(f"refs/orchestrator/{st.run_id}/"), \
+                task.total_attempts
+            while f"{name}{n}" in taken:  # never replace earlier work
+                n += 1
+            task.archived_ref, task.restored_ref = f"{name}{n}", ""
             self.git.keep_ref(task.archived_ref, commit)
             self.git.restore(clean)
         st.partial, task.session_id, task.no_change_claims = None, None, 0
         task.pending_requests, task.command_results, task.command_rounds = [], "", 0
+
+    def _restore_archive(self, tid: str) -> None:
+        """Put the archived unfinished work of this task back, once, merged with what happened since."""
+        st, task = self.state, self.state.tasks[tid]
+        if not task.archived_ref or task.restored_ref == task.archived_ref or st.partial:
+            return
+        commit = self.git.commit_of(task.archived_ref)
+        tree = self.git.merged_tree(st.head, commit)
+        if tree is None:
+            task.restored_ref = task.archived_ref
+            task.feedback.append(f"GUIDANCE: your earlier unfinished work no longer merges with the current code. It is "
+                                 f"kept as commit {commit} (profile git-show); take over by hand what is still right.")
+            self._log("work_restored", f"{tid}: saklanan yarım çalışma çakışıyor, yalnızca başvuru olarak verildi",
+                      task=tid, ref=task.archived_ref, merged=False)
+            return
+        st.inflight = {"op": "command", "task_id": tid, "started_at": iso(self.clock.now())}  # a crash undoes it
+        self._save()
+        self.git.restore(tree)
+        self._scope_problem(tid)
+        self._capture_partial(tid)
+        st.inflight, task.restored_ref = None, task.archived_ref
+        self._save()
+        self._log("work_restored", f"{tid}: saklanan yarım çalışma güncel commit ile birleştirilip geri getirildi",
+                  task=tid, ref=task.archived_ref, merged=True)
 
     def _give_up(self, tid: str, reason: str) -> None:
         task = self.state.tasks[tid]
@@ -1100,33 +1222,97 @@ class Runner:
         cwd = (root / command.cwd).resolve()
         if not cwd.is_relative_to(root.resolve()) or not cwd.is_dir():
             raise PolicyError(f"{command.id}: cwd worktree içinde yok: {command.cwd}")
-        argv = wrap(command.argv, worktree=root, cwd=cwd, git_dir=self.git.common_dir(),
-                    config=self.config, network=command.network)
         base = self._log_base(f"{op}-{tid + '-' if tid else ''}{command.id}")
         st.inflight = {"op": op, "task_id": tid, "started_at": iso(self.clock.now())}
         self._save()
-        try:
-            done = run_process(argv, cwd=root, env=command_env(self.config), log_base=base,
-                               timeout=command.timeout_seconds, should_stop=self.should_stop,
-                               on_spawn=lambda identity: self._flight(proc=identity),
-                               limits=command_limits(self.config))
-        except OSError as exc:
-            raise NeedsHuman(f"Komut başlatılamadı: {command.id}: {exc}") from exc
+        if command.device:
+            return self._on_device(command, base, tid)
+        if down := self._unreachable(command):
+            return self._no_result(command, base, f"Yerel servis yanıt vermiyor: {down}")
+        with Gateway(command, self.config) as gate:
+            mounts = gate.mounts()
+            for name in command.caches:
+                mounts += ["--bind", str(cache_dir(name)), f"/run/cache/{name}"]
+            argv = wrap(gate.argv(command.argv), worktree=root, cwd=cwd, git_dir=self.git.common_dir(),
+                        config=self.config, network=command.network, extra=mounts)
+            try:
+                done = run_process(argv, cwd=root, env={**command_env(self.config), **gate.env(), **command.env},
+                                   log_base=base, timeout=command.timeout_seconds, should_stop=self.should_stop,
+                                   on_spawn=lambda identity: self._flight(proc=identity),
+                                   limits=command_limits(self.config))
+            except OSError as exc:
+                raise NeedsHuman(f"Komut başlatılamadı: {command.id}: {exc}") from exc
+            finally:
+                if gate.opened or gate.refused:
+                    self.store.event("network", id=command.id, task=tid, opened=sorted(gate.opened),
+                                     refused=sorted(gate.refused))
         code = 124 if done.timed_out else 125 if done.output_overflow else done.returncode
         if code == 1 and done.stderr.startswith("bwrap: execvp "):
             code = 127  # the program does not exist: that is not a failed check
         output = redact((done.stdout[-EXCERPT:] + "\n" + done.stderr[-EXCERPT:]).strip())
+        if gate.refused:
+            output += f"\n[controller] connections that are not approved were refused: {sorted(gate.refused)[:10]}"
         st.inflight = None
         self._stdout = done.stdout
         return {"id": command.id, "argv": command.argv, "returncode": code,
                 "seconds": round(done.duration, 1), "log": f"{base.name}.stdout.log",
                 "excerpt": output[-EXCERPT:]}
 
+    def _unreachable(self, command: Command) -> str:
+        """Address of an approved local service that stays silent; a short restart is waited for."""
+        for service in (s for s in self.config.service if s.id in command.services):
+            deadline = time.monotonic() + SERVICE_WAIT
+            while True:
+                try:
+                    socket.create_connection((service.host, service.port), 5).close()
+                    break
+                except OSError:
+                    if time.monotonic() > deadline:
+                        return f"{service.id} ({service.address})"
+                    self._check_stop()
+                    time.sleep(2)
+        return ""
+
+    def _no_result(self, command: Command, base: Path, reason: str) -> dict:
+        """The check could not run at all, which says nothing about the code."""
+        self.state.inflight, self._stdout = None, ""
+        atomic_write(Path(f"{base}.stdout.log"), reason)
+        return {"id": command.id, "argv": command.argv, "returncode": 127, "seconds": 0.0, "excerpt": reason,
+                "log": f"{base.name}.stdout.log", "unavailable": reason}
+
+    def _on_device(self, command: Command, base: Path, tid: str | None) -> dict:
+        st, begin = self.state, time.monotonic()
+        device = Device(self.config, Path(st.worktree), self.store.evidence, tid or "gate", self.should_stop)
+        code, text = device.run(command)
+        text = redact(text)
+        st.evidence += [{"task": tid, "file": p.name, "command": command.id, "head": st.head, "revision": st.plan_revision,
+                         "at": iso(self.clock.now())} for p in device.files]
+        if code == 127:
+            return self._no_result(command, base, f"Emülatör kullanılamıyor: {text}")
+        self._check_stop()
+        atomic_write(Path(f"{base}.stdout.log"), text)
+        st.inflight, self._stdout = None, text
+        return {"id": command.id, "argv": command.argv, "returncode": code,
+                "seconds": round(time.monotonic() - begin, 1), "log": f"{base.name}.stdout.log", "excerpt": text[-EXCERPT:]}
+
+    def _show_app(self) -> None:
+        """Leave the current state of the app visible on the emulator. Best effort, never a reason to fail."""
+        if not self.config.android_serial or self.state.status == "PAUSED":
+            return
+        for step in (["device-launch"], ["device-wait", "seconds=8"], ["device-screenshot", "name=son-durum"]):
+            check = self._on_device(Command(step[0], step, device="action"), self._log_base("final-" + step[0]), None)
+            if check["returncode"]:
+                self._log("device", f"Uygulama emülatörde açık bırakılamadı: {check['excerpt'][:200]}", id=step[0])
+                return
+
     def _verify(self, tid: str) -> None:
         st, task, spec = self.state, self.state.tasks[tid], self.specs[tid]
         self._status("VERIFYING")
         tree = self._work_tree()
         task.checks = []
+        if problem := self._sync_setup():
+            self._attempt_failed(tid, f"The dependencies cannot be installed: {problem}")
+            return
         for command in self.config.verification:
             if not command.always and command.id not in spec["verification_ids"]:
                 continue
@@ -1141,6 +1327,15 @@ class Runner:
                 self._settle(tree, command, f"{tid}-verify")  # generated files are never committed
                 st.inflight = None
             task.checks.append(check)
+            if reason := check.get("unavailable"):
+                self._log("check", f"{tid}: {command.id} çalıştırılamadı: {reason}", task=tid, id=command.id,
+                          argv=command.argv, returncode=127, seconds=0)
+                if not command.device or command.always:
+                    raise NeedsHuman(f"{command.id} doğrulaması çalıştırılamadı: {reason}")
+                task.blocker = reason
+                self._archive(tid)
+                self._block(tid)
+                return
             if check["returncode"] == 127 and "/" not in command.argv[0]:
                 raise NeedsHuman(f"Doğrulama komutu {command.id} çalıştırılamıyor: '{command.argv[0]}' sandbox içinde "
                                  "bulunamadı. Bunu hiçbir model düzeltemez; aracı kurun veya readonly_paths ekleyin.")
@@ -1217,8 +1412,10 @@ class Runner:
     def _review(self, review: ReviewState) -> None:
         st = self.state
         self._status("MILESTONE_REVIEW")
-        result = self._call("codex", f"review:{review.id}", prompts.review(review, st, self.plan, self.config), "review",
-                            self.config.review_timeout_seconds)
+        shots = [self.store.evidence / e["file"] for e in st.evidence if e["task"] in review.task_ids]
+        result = self._call("codex", f"review:{review.id}", prompts.review(review, st, self.plan, self.config, shots),
+                            "review", self.config.review_timeout_seconds,
+                            images=[p for p in shots if p.is_file()][-MAX_IMAGES:])
         if result.error and result.error.kind in WAIT_KINDS:
             return
         problem = result.error.message if result.error else None
@@ -1233,6 +1430,13 @@ class Runner:
                 problem = "CHANGES_REQUIRED kararı bulgu içermiyor"
             elif verdict == "PASS" and any(f["severity"] != "minor" for f in findings):
                 verdict = "CHANGES_REQUIRED"  # contradictory answer: the strict reading wins
+            elif verdict in ("BLOCKED", "HUMAN_REQUIRED") and self._delegated() and not any(
+                    d["type"] in ("HUMAN_REQUIRED", "BLOCKED") for d in data["decisions"]):
+                problem = (f"verdict {verdict} without a matching decision leaves the work without an owner. Decide it: PASS, "
+                           "CHANGES_REQUIRED with findings, BLOCKED decisions for tasks that have to wait for "
+                           "something, or a HUMAN_REQUIRED decision with its human_category")
+            if problem:
+                st.op_feedback[review.id] = [redact(problem)]
         outcome = None
         if not problem:
             outcome, problem = self._evaluate(data, review.id)
@@ -1268,8 +1472,11 @@ class Runner:
         elif verdict == "CHANGES_REQUIRED":
             review.status = "FAILED"
             for tid in dict.fromkeys(f["task_id"] for f in findings):
-                st.tasks[tid].blocker = f"Onarım sonrası inceleme geçmedi: {review.summary}"
-                st.tasks[tid].status = "BLOCKED"
+                task = st.tasks[tid]
+                task.blocker, task.repairing = f"Onarım sonrası inceleme geçmedi: {review.summary}", True
+                task.status = "AWAITING_DECISION" if self._delegated() and not task.consulted else "BLOCKED"
+                task.feedback = [f"REVIEW ({f['severity']}) {f['file']}: {f['description']}\nRequired: "
+                                 f"{f['required_change']}" for f in findings if f["task_id"] == tid]
         else:
             review.status = "HUMAN_REQUIRED"
         self._adopt(outcome)
@@ -1306,6 +1513,10 @@ class Runner:
                 origin, replans = outcome.lineage[tid]
                 st.tasks[tid] = TaskState(tid, origin=origin, replans=replans)
                 continue
+            if action == "consult":  # here tid is the decision id
+                st.consults.append({"id": tid, "question": text, "status": "OPEN", "answer": ""})
+                st.replan_requested = True
+                continue
             task = st.tasks[tid]
             if action == "update":
                 task.feedback.append(f"GUIDANCE from the architect: the task definition changed: {text}")
@@ -1321,8 +1532,20 @@ class Runner:
             elif action == "block":
                 task.blocker = text
                 self._block(tid)
+            elif action == "hold":  # its commits stay; it is checked and reviewed again once it is released
+                task.blocker, task.held = text, True
+                self._block(tid)
+                for review in st.reviews.values():
+                    if tid in review.task_ids:
+                        review.status = "REPAIRING"
+            elif action == "release":
+                task.status, task.held, task.blocker, task.consulted = "IMPLEMENTED", False, None, False
+                task.replans += 1
+                for review in st.reviews.values():
+                    if tid in review.task_ids and review.status == "FAILED":
+                        review.status = "REPAIRING"
             elif action == "replan":
-                task.status = "NEEDS_REPAIR" if task.commits else "PENDING"
+                task.status, task.held, task.needs_permission = "NEEDS_REPAIR" if task.commits else "PENDING", False, ""
                 task.replans, task.attempts, task.consulted, task.blocker = task.replans + 1, 0, False, None
                 task.feedback = [f for f in task.feedback if f.startswith("REVIEW")] + [
                     f"GUIDANCE from the architect: {text}"]
@@ -1330,7 +1553,7 @@ class Runner:
                     if tid in review.task_ids and review.status == "FAILED":
                         review.status = "REPAIRING"
             elif action == "reject":
-                task.status, task.repairing, task.attempts = "NEEDS_REPAIR", True, 0
+                task.status, task.repairing, task.attempts, task.replans = "NEEDS_REPAIR", True, 0, task.replans + 1
                 task.feedback = [f"REVIEW (architect): {text}"]
                 for review in st.reviews.values():
                     if tid in review.task_ids and review.status in ("PASS", "REVIEW_PENDING"):
@@ -1341,11 +1564,12 @@ class Runner:
                   decisions=[{k: d[k] for k in ("decision_id", "type", "task_ids", "rationale")}
                              for d in outcome.accepted], questions=outcome.questions)
 
-    def _replan(self) -> None:
-        """The operator answered a question: let the architect turn the answer into plan decisions."""
+    def _replan(self, advance: bool = False) -> None:
+        """Let the architect turn an answer into plan decisions, or (advance) open the way for blocked work."""
         st = self.state
         self._status("MILESTONE_REVIEW")
-        result = self._call("codex", "manage", prompts.manage(st, self.plan, self.config), "decision",
+        result = self._call("codex", "manage", prompts.manage(st, self.plan, self.config, self._roadmap_open()
+                                                              if advance else None), "decision",
                             self.config.review_timeout_seconds)
         if result.error and result.error.kind in WAIT_KINDS:
             return
@@ -1353,11 +1577,35 @@ class Runner:
         if problem:
             if self._op_failed("manage") >= 2:
                 st.op_failures.pop("manage")
-                raise NeedsHuman(f"Codex yanıtınızı geçerli plan kararlarına çeviremedi: {problem}")
+                if not advance:
+                    raise NeedsHuman(f"Codex yanıtınızı geçerli plan kararlarına çeviremedi: {problem}")
+                st.autonomy_mark = f"{st.head}:{st.plan_revision}"  # the open points themselves are reported
             return
         st.op_failures.pop("manage", None)
         st.replan_requested = False
         self._adopt(outcome)
+        if advance:
+            st.autonomy_rounds += 1
+            st.autonomy_mark = f"{st.head}:{st.plan_revision}"
+
+    def _consult(self, asked: dict) -> None:
+        """The architect wants the developer's opinion before deciding. Read-only; the decision stays with Codex."""
+        st = self.state
+        self._status("MILESTONE_REVIEW")
+        op = f"consult:{asked['id']}"
+        result = self._call("claude", op, prompts.consult(asked, self.plan, self.config, st), "opinion",
+                            self.config.review_timeout_seconds, read_only=True)
+        if result.error and result.error.kind in WAIT_KINDS:
+            return
+        if result.error and self._op_failed(op) < 2:
+            return
+        st.op_failures.pop(op, None)
+        asked["status"] = "ANSWERED"
+        asked["answer"] = f"No opinion available: {result.error.message}" if result.error else \
+            json.loads(redact(json.dumps(result.data, ensure_ascii=False)))
+        st.replan_requested = True
+        self._log("consult", f"Claude görüşü alındı: {asked['id']}", id=asked["id"], question=asked["question"],
+                  answer=asked["answer"])
 
     def _decide(self, tid: str) -> None:
         task = self.state.tasks[tid]
@@ -1368,7 +1616,8 @@ class Runner:
         if result.error and result.error.kind in WAIT_KINDS:
             return
         outcome, problem = (None, result.error.message) if result.error else self._evaluate(result.data, op)
-        if not problem and result.data["decision"] == "REPLAN" and tid not in {e[1] for e in outcome.effects}:
+        asks = bool(outcome) and any(e[0] == "consult" for e in outcome.effects)
+        if not problem and result.data["decision"] == "REPLAN" and not asks and tid not in {e[1] for e in outcome.effects}:
             problem = f"REPLAN contains no decision that changes task {tid}"
             self.state.op_feedback[op] = [problem]
         if problem and self._op_failed(op) < 2:
@@ -1376,6 +1625,9 @@ class Runner:
         self.state.op_failures.pop(op, None)
         if problem:
             outcome, result.data = None, None
+        if outcome and asks and tid not in {e[1] for e in outcome.effects}:
+            self._adopt(outcome)
+            return  # this task is decided with the developer's opinion at hand
         task.consulted = True
         if outcome:
             self._adopt(outcome)
@@ -1384,7 +1636,10 @@ class Runner:
         decision = result.data["decision"] if result.data else "BLOCKED"
         self._log("decision", f"{tid}: mimar kararı {decision}", task=tid, decision=decision)
         if decision == "RETRY_WITH_GUIDANCE":
-            task.status = "NEEDS_REPAIR" if task.repairing else "PENDING"
+            task.status, task.needs_permission = "NEEDS_REPAIR" if task.repairing else "PENDING", ""
+            for review in self.state.reviews.values():
+                if tid in review.task_ids and review.status == "FAILED":
+                    review.status = "REPAIRING"
             task.attempts = self.config.max_worker_attempts_per_task - 1
             task.feedback = [f for f in task.feedback if f.startswith("REVIEW")]
             task.feedback.append(f"GUIDANCE from the architect: {result.data['guidance']}")
@@ -1417,6 +1672,8 @@ class Runner:
                   revision=st.plan_revision)
         self._status("FINAL_VALIDATION")
         tree, checks = self.git.tree_of(st.head), {}
+        if problem := self._sync_setup():
+            raise NeedsHuman(f"Yayın kapıları için bağımlılıklar kurulamadı: {problem}")
         for command in self.config.verification:
             if not any(command.id in g.checks for g in self.config.gate):
                 continue

@@ -52,7 +52,11 @@ HUMAN_ONLY = {
     "NEW_DEPENDENCY": "yeni bağımlılık (allow_dependency_changes=true değilse)",
     "NETWORK": "komutlara ağ erişimi",
     "PERMISSION": "yeni komut, yol veya izin",
+    "CREDENTIALS": "gerçek kimlik bilgisi, gizli anahtar veya hesap",
 }
+# Of these the operator may hand over the ones that the envelope itself enforces: a command, host or file
+# that is not approved stays impossible, whatever the architect decides.
+DELEGABLE = ("NEW_DEPENDENCY", "NETWORK", "PERMISSION")
 # A project must say for each of these how it is checked, or why it does not apply.
 GATE_CATEGORIES = ("functional", "build", "typecheck", "lint", "unit", "integration", "e2e", "security",
                    "performance")
@@ -79,6 +83,22 @@ PROTECTED_PREFIXES = [".github/workflows/", ".gitlab-ci.yml", ".circleci/"]
 
 
 @dataclass
+class Service:
+    """One TCP service on this machine that approved commands may reach from inside the sandbox."""
+    id: str
+    address: str                                           # 127.0.0.1:PORT
+    postgres_database: str = ""                            # the only database that may be opened there
+
+    @property
+    def host(self) -> str:
+        return self.address.rpartition(":")[0]
+
+    @property
+    def port(self) -> int:
+        return int(self.address.rpartition(":")[2])
+
+
+@dataclass
 class Command:
     id: str
     argv: list[str]
@@ -89,6 +109,12 @@ class Command:
     description: str = ""
     params: dict[str, str] = field(default_factory=dict)   # [[profile]] only: placeholder -> type
     writes: list[str] = field(default_factory=list)        # outputs that may stay in the worktree
+    services: list[str] = field(default_factory=list)      # [[service]] ids reachable on the sandbox's loopback
+    hosts: list[str] = field(default_factory=list)         # host names reachable through the filtering proxy
+    caches: list[str] = field(default_factory=list)        # persistent private directories at /run/cache/NAME
+    env: dict[str, str] = field(default_factory=dict)
+    on_change: list[str] = field(default_factory=list)     # [[setup]]: run again when one of these files changed
+    device: str = ""                                       # [[verification]]: built-in device check, not a program
 
 
 @dataclass
@@ -159,6 +185,22 @@ class Config:
     agent_isolation: str = "strict"
     agent_readonly_paths: list[str] = field(default_factory=list)
     on_overage: str = "stop"
+    # --- delegated authority and controlled capabilities (added by an approved envelope version) ---
+    product_authority: str = "operator"                    # operator | delegated
+    delegated_requires: list[str] = field(default_factory=list)
+    max_autonomy_rounds: int = 12
+    service: list[Service] = field(default_factory=list)
+    host_generated: list[str] = field(default_factory=list)   # ignored files written by the operator's dev servers
+    web_domains: list[str] = field(default_factory=list)      # official documentation the developer may fetch
+    codex_web_search: str = "disabled"
+    reference_skills: list[str] = field(default_factory=list)  # skill directories, readable as plain instructions
+    asset_hosts: list[str] = field(default_factory=list)      # sites with free assets, see _asset.py
+    asset_paths: list[str] = field(default_factory=list)      # where downloaded assets may be stored
+    android_serial: str = ""                               # an emulator; physical devices are not supported
+    android_package: str = ""
+    android_activity: str = ".MainActivity"
+    android_sdk: str = ""
+    android_reverse_ports: list[int] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -178,6 +220,7 @@ class Config:
         for key in ("verification", "setup", "profile"):
             data[key] = [_command(key, c) for c in data.get(key, [])]
         data["gate"] = [_gate(g) for g in data.get("gate", [])]
+        data["service"] = [_service(x) for x in data.get("service", [])]
         config = cls(**data)
         config.check()
         return config
@@ -205,11 +248,13 @@ class Config:
             raise ConfigError("sandbox_mode='none' için allow_unsandboxed=true gerekir "
                               "(yalnızca tek kullanımlık VM/kullanıcı hesabında).")
         for key in ("readonly_paths", "env_passthrough", "protected_paths", "product_acceptance", "out_of_scope",
-                    "allowed_paths", "allowed_generated", "allowed_registries", "agent_readonly_paths"):
+                    "allowed_paths", "allowed_generated", "allowed_registries", "agent_readonly_paths",
+                    "host_generated", "web_domains", "reference_skills", "asset_hosts", "asset_paths"):
             if not all(isinstance(v, str) and v for v in getattr(self, key)):
                 raise ConfigError(f"{key} boş olmayan metinlerden oluşmalı")
         for name, choices in (("agent_isolation", ("strict", "none")), ("on_overage", ("stop", "wait")),
-                              ("autonomous_risk", RISKS)):
+                              ("autonomous_risk", RISKS), ("product_authority", ("operator", "delegated")),
+                              ("codex_web_search", ("disabled", "cached", "live"))):
             if getattr(self, name) not in choices:
                 raise ConfigError(f"{name} şunlardan biri olmalı: {', '.join(choices)}")
         if self.agent_isolation == "none" and not self.allow_unsandboxed:
@@ -221,17 +266,59 @@ class Config:
         if len(ids) != len(set(ids)):
             raise ConfigError("Doğrulama komutu kimlikleri benzersiz olmalı")
         names = ids + [c.id for c in self.profile]
-        if len(names) != len(set(names)) or any(n.startswith("git-") for n in names):
-            raise ConfigError("Komut kimlikleri benzersiz olmalı ve 'git-' ile başlamamalı")
+        if len(names) != len(set(names)) or any(
+                n.startswith(("git-", "device-", "asset-")) for n in names):
+            raise ConfigError("Komut kimlikleri benzersiz olmalı ve 'git-', 'device-' veya 'asset-' ile başlamamalı")
         for command in self.verification + self.setup + self.profile:
             check_command(command)
-            check_installer(command, command in self.setup, self.allow_unlocked_install)
+            check_installer(command, command in self.setup, self.allow_unlocked_install, self.allow_dependency_changes)
             if command.params and command not in self.profile:
                 raise ConfigError(f"{command.id}: params yalnızca [[profile]] komutlarında kullanılabilir")
             check_params(command)
+            self._check_reach(command)
         self._check_gates(set(ids))
+        self._check_capabilities()
         if any(c.network for c in self.verification + self.profile):
             raise ConfigError("network=true yalnızca [[setup]] komutlarında kullanılabilir")
+
+    def _check_reach(self, command: Command) -> None:
+        if unknown := set(command.services) - {s.id for s in self.service}:
+            raise ConfigError(f"{command.id}: tanımsız [[service]] kimlikleri {sorted(unknown)}")
+        if bad := [h for h in command.hosts if not is_host(h)]:
+            raise ConfigError(f"{command.id}: geçersiz alan adları {bad}")
+        if command.network and (command.services or command.hosts):
+            raise ConfigError(f"{command.id}: network=true ile services/hosts birlikte kullanılamaz")
+        if bad := [c for c in command.caches if not ID_RE.fullmatch(c)]:
+            raise ConfigError(f"{command.id}: geçersiz önbellek adları {bad}")
+        if command.on_change and command not in self.setup:
+            raise ConfigError(f"{command.id}: on_change yalnızca [[setup]] komutlarında kullanılabilir")
+        if command.device and (command.device not in DEVICE_CHECKS or command not in self.verification
+                               or not self.android_serial):
+            raise ConfigError(f"{command.id}: device yalnızca [[verification]] içinde, android_serial ile ve şu "
+                              f"değerlerle kullanılabilir: {', '.join(DEVICE_CHECKS)}")
+
+    def _check_capabilities(self) -> None:
+        for service in self.service:
+            check_service(service)
+        if len({s.id for s in self.service}) != len(self.service):
+            raise ConfigError("[[service]] kimlikleri benzersiz olmalı")
+        if bad := set(self.delegated_requires) - set(DELEGABLE):
+            raise ConfigError(f"delegated_requires yalnızca şunları içerebilir: {', '.join(DELEGABLE)}; {sorted(bad)} "
+                              "her zaman insan kararıdır")
+        if bad := [d for d in self.web_domains if not is_host(d) or "*" in d]:
+            raise ConfigError(f"web_domains: geçersiz alan adları {bad}")
+        if bad := [d for d in self.asset_hosts if not is_host(d)]:
+            raise ConfigError(f"asset_hosts: geçersiz alan adları {bad}")
+        if bool(self.asset_hosts) != bool(self.asset_paths) or not all(is_safe_relative(p) for p in self.asset_paths):
+            raise ConfigError("asset_hosts ve asset_paths birlikte tanımlanmalı; yollar worktree içinde göreli olmalı")
+        if self.android_serial:
+            if not re.fullmatch(r"emulator-\d{4,5}", self.android_serial):
+                raise ConfigError("android_serial yalnızca bir emülatör olabilir (emulator-5554 gibi)")
+            if not re.fullmatch(r"[A-Za-z]\w*(\.\w+)+", self.android_package) or \
+                    not re.fullmatch(r"\.?\w+(\.\w+)*", self.android_activity):
+                raise ConfigError("android_package ve android_activity geçerli adlar olmalı")
+            if not all(type(p) is int and 1024 <= p < 65536 for p in self.android_reverse_ports):
+                raise ConfigError("android_reverse_ports 1024-65535 arasında portlar olmalı")
 
     def _check_gates(self, checks: set[str]) -> None:
         if len({g.id for g in self.gate}) != len(self.gate):
@@ -259,8 +346,12 @@ class Config:
         """Categories the operator has neither configured nor declared inapplicable."""
         return [c for c in GATE_CATEGORIES if c not in {g.category for g in self.gate}]
 
+    def agent_visible(self) -> list[str]:
+        """Directories outside the worktree that both models may read."""
+        return [*self.agent_readonly_paths, *self.reference_skills]
+
     def generated_globs(self) -> list[str]:
-        return [*self.allowed_generated, *(w for c in self.verification + self.setup + self.profile
+        return [*self.allowed_generated, *self.host_generated, *(w for c in self.verification + self.setup + self.profile
                                            for w in c.writes)]
 
 
@@ -275,9 +366,40 @@ def _command(section: str, data: object) -> Command:
             or type(command.always) is not bool or type(command.network) is not bool \
             or type(command.description) is not str or type(command.params) is not dict \
             or type(command.writes) is not list \
-            or not all(isinstance(w, str) and is_safe_relative(w) for w in command.writes):
+            or not all(isinstance(w, str) and is_safe_relative(w) for w in command.writes) \
+            or not all(type(v) is list and all(isinstance(i, str) for i in v) for v in (
+                command.services, command.hosts, command.caches, command.on_change)) \
+            or type(command.device) is not str or type(command.env) is not dict or not all(
+                re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", k) and isinstance(v, str) for k, v in command.env.items()):
         raise ConfigError(f"[[{section}]] {command.id!r}: alan türleri geçersiz")
     return command
+
+
+# Ports that would hand over the machine or a phone instead of one service.
+_CONTROL_PORTS = {22, 2375, 2376, 5037, 5554, 5555}
+DEVICE_CHECKS = ("android-smoke",)
+
+
+def is_host(name: str) -> bool:
+    return re.fullmatch(r"(\*\.)?([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*[a-z0-9]", name) is not None \
+        and not name.endswith((".local", ".localhost", ".internal", ".lan"))
+
+
+def _service(data: object) -> Service:
+    if isinstance(data, Service):
+        return data
+    try:
+        return Service(**data)
+    except TypeError as exc:
+        raise ConfigError(f"[[service]] geçersiz: {exc}") from exc
+
+
+def check_service(service: Service) -> None:
+    if not all(isinstance(v, str) for v in (service.id, service.address, service.postgres_database)) \
+            or not ID_RE.fullmatch(service.id) or not re.fullmatch(r"127\.0\.0\.1:\d{4,5}", service.address) \
+            or not 1024 <= service.port < 65536 or service.port in _CONTROL_PORTS:
+        raise ConfigError(f"[[service]] {service.id!r}: address 127.0.0.1:PORT olmalı; adb, SSH ve Docker portları "
+                          "verilemez")
 
 
 def _gate(data: object) -> Gate:
@@ -325,7 +447,7 @@ def check_command(command: Command) -> None:
         raise PolicyError(f"{command.id}: cwd worktree içinde göreli bir yol olmalı")
 
 
-def check_installer(command: Command, setup: bool, allow_unlocked: bool) -> None:
+def check_installer(command: Command, setup: bool, allow_unlocked: bool, may_change: bool = False) -> None:
     name = os.path.basename(command.argv[0])
     rest = command.argv[1:]
     if name in ("python", "python3") and rest[:1] == ["-m"] and len(rest) > 1:
@@ -333,22 +455,25 @@ def check_installer(command: Command, setup: bool, allow_unlocked: bool) -> None
     verb = next((a for a in rest if not a.startswith("-")), "")
     if name not in _INSTALLERS or not (verb in _INSTALLERS[name] or name == "yarn" and not verb):
         return
+    if may_change and command.hosts:
+        return  # approved dependency changes: only the listed registries are reachable
     if not setup:
-        raise PolicyError(f"{command.id}: bağımlılık kurulumu yalnızca [[setup]] bölümünde tanımlanabilir")
+        raise PolicyError(f"{command.id}: bağımlılık kurulumu yalnızca [[setup]] bölümünde tanımlanabilir (ya da "
+                          "allow_dependency_changes=true ve hosts ile)")
     locked = any(name == tool and need <= set(rest) for tool, need in _LOCKED)
-    if command.network and not locked and not allow_unlocked:
+    if (command.network or command.hosts) and not locked and not allow_unlocked:
         raise PolicyError(f"{command.id}: ağ açık kurulum kilit dosyasına bağlı olmalı (npm ci, yarn install "
                           "--immutable, pnpm install --frozen-lockfile …) ya da allow_unlocked_install=true")
 
 
-PARAM_TYPES = ("path", "name", "int")
+PARAM_TYPES = ("path", "name", "int", "decimal", "package", "url", "track")
 
 
 def check_params(command: Command) -> None:
     used = {n for a in command.argv for n in re.findall(r"\{([a-z_]+)\}", a)} if command.params else set()
     for name, kind in command.params.items():
         if not isinstance(kind, str) or not re.fullmatch(r"[a-z_]+", name) or \
-                kind.removesuffix("?") not in PARAM_TYPES and not re.fullmatch(r"choice:[\w.:-]+(\|[\w.:-]+)*\??", kind):
+                kind.removesuffix("?") not in PARAM_TYPES and not re.fullmatch(r"choice:[\w.:@/-]+(\|[\w.:@/-]+)*\??", kind):
             raise ConfigError(f"{command.id}: geçersiz parametre {name!r}: {kind!r}")
         if kind.endswith("?") and f"{{{name}}}" not in command.argv:
             raise ConfigError(f"{command.id}: isteğe bağlı {name!r} kendi başına bir argüman olmalı")
@@ -402,6 +527,12 @@ def matches(path: str, pattern: str) -> bool:
     return re.fullmatch(out + "(?:/.*)?", path, re.S) is not None
 
 
+def brokered(path: str, config: Config) -> bool:
+    """A protected file that an approved command profile names literally as its output. The worker itself cannot
+    write it (it is mounted read-only for its process), so a change can only come from that command."""
+    return config.agent_isolation == "strict" and any(path == w for c in config.profile for w in c.writes)
+
+
 def path_violation(path: str, allowed: list[str], config: Config,
                    extra_protected: list[str] = ()) -> str | None:
     """Reason why the worker may not change this path, or None."""
@@ -412,7 +543,7 @@ def path_violation(path: str, allowed: list[str], config: Config,
         return "korunan dosya"
     if any(path.startswith(prefix) for prefix in PROTECTED_PREFIXES):
         return "korunan CI/deploy dosyası"
-    if any(matches(path, p) for p in [*config.protected_paths, *extra_protected]):
+    if any(matches(path, p) for p in [*config.protected_paths, *extra_protected]) and not brokered(path, config):
         return "operatör tarafından korunan yol"
     if any(fnmatch.fnmatchcase(parts[-1], glob) for glob in SECRET_GLOBS):
         return "gizli bilgi dosyası"
@@ -448,7 +579,7 @@ def billing_variables() -> list[str]:
 def command_env(config: Config) -> dict[str, str]:
     keep = {"PATH", "LANG", "TZ", "TERM", *config.env_passthrough}
     env = {k: v for k, v in os.environ.items() if k in keep or k.startswith("LC_")}
-    env.update(HOME="/tmp", TMPDIR="/tmp", CI="1")
+    env.update(HOME="/tmp", TMPDIR="/tmp", CI="1", EXPO_NO_TELEMETRY="1")
     if config.allowed_registries:
         first = config.allowed_registries[0]
         env.update(npm_config_registry=first, YARN_NPM_REGISTRY_SERVER=first, PIP_INDEX_URL=first)

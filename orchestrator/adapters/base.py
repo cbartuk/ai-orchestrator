@@ -22,7 +22,8 @@ class Isolation:
     """What a confined model process may see besides its working directory."""
     git_dir: Path
     hidden: list[Path] = field(default_factory=list)     # original checkout, controller state
-    frozen: list[Path] = field(default_factory=list)     # generated output: visible but read-only
+    frozen: list[Path] = field(default_factory=list)     # generated output, protected files: visible, read-only
+    readable: list[Path] = field(default_factory=list)   # outside the worktree, read-only: screenshots
 
 
 @dataclass
@@ -37,6 +38,7 @@ class AgentRequest:
     fork: bool = False            # continue resume_session in a copy with a new id (operator-approved)
     read_only: bool = False
     isolation: Isolation | None = None
+    images: list[Path] = field(default_factory=list)      # attached if the provider supports it
     # Called while the process runs, as soon as the provider names its session: (id, cwd or None).
     # Raising aborts the call.
     on_session: Callable[[str, str | None], None] | None = None

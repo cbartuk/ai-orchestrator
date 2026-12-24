@@ -1,4 +1,5 @@
-"""Claude Code CLI adapter: non-interactive worker with file tools only (no Bash, no web).
+"""Claude Code CLI adapter: non-interactive worker with file tools only (no Bash; web pages only from the
+documentation sites in web_domains).
 
 Commands are not run by Claude but requested in the structured result and executed by the controller's
 command broker. agent_isolation="strict" additionally puts the whole process into bubblewrap.
@@ -74,26 +75,36 @@ class ClaudeAdapter:
         for path in dict.fromkeys(p.absolute() for p in visible):
             path.mkdir(parents=True, exist_ok=True, mode=0o700)
             mounts.append(("bind", path.resolve()))
-        mounts += [("ro-bind", Path(p).expanduser().absolute()) for p in self.config.agent_readonly_paths]
         iso = request.isolation
+        mounts += [("ro-bind", p) for p in self._readable(request)]
         return wrap_agent([str(binary), *argv[1:]], worktree=request.cwd, git_dir=iso.git_dir, mounts=mounts,
                           hidden=iso.hidden, frozen=iso.frozen)
+
+    def _readable(self, request: AgentRequest) -> list[Path]:
+        extra = request.isolation.readable if request.isolation else []
+        return [*(Path(p).expanduser().absolute() for p in self.config.agent_visible()), *extra]
 
     # --- invocation ------------------------------------------------------------------------
 
     def argv(self, request: AgentRequest) -> list[str]:
-        tools = ",".join(READ_TOOLS + ([] if request.read_only else WRITE_TOOLS))
+        names = READ_TOOLS + ([] if request.read_only else WRITE_TOOLS)
+        web = [f"WebFetch(domain:{d})" for d in self.config.web_domains]
+        tools, allowed = ",".join(names + (["WebFetch"] if web else [])), ",".join(names + web)
+        denied = [t for t in DENIED_TOOLS if not (web and t == "WebFetch")]
+        extra = [str(p) for p in self._readable(request)]
         deny = [f"Read(**/{g})" for g in SECRET_GLOBS] + [f"Edit(**/{g})" for g in SECRET_GLOBS]
         for name in PROTECTED_NAMES:
             deny += [f"Edit(**/{name})", f"Edit(**/{name}/**)"]
         for path in request.isolation.frozen if request.isolation else []:
             deny.append(f"Edit(**/{path.relative_to(request.cwd)}/**)")
+        # Absolute rules ("//"), so that a protected top-level name does not match the same name elsewhere.
+        deny += [f"Edit(/{request.cwd}/{p})" for p in [*self.config.protected_paths, *self.config.host_generated]]
         # stream-json carries the same result envelope as json, plus rate_limit_event with
         # a machine-readable reset time, and the session id even if the call is killed.
         args = [self.config.claude_bin, "-p", "--output-format", "stream-json", "--verbose",
                 "--restricted", "--strict-mcp-config", "--no-chrome", "--disable-slash-commands",
-                "--permission-mode", "dontAsk", f"--tools={tools}", f"--allowedTools={tools}",
-                f"--disallowedTools={','.join(DENIED_TOOLS)}",
+                "--permission-mode", "dontAsk", f"--tools={tools}", f"--allowedTools={allowed}",
+                f"--disallowedTools={','.join(denied)}", *(["--add-dir", *extra] if extra else []),
                 "--settings", json.dumps({"permissions": {"deny": deny}}),
                 "--max-turns", str(self.config.claude_max_turns_per_call),
                 "--json-schema", json.dumps(load_schema(request.schema))]
@@ -112,7 +123,7 @@ class ClaudeAdapter:
         require_flags("claude", help_text, [
             "--print", "--output-format", "stream-json", "--verbose", "--restricted",
             "--strict-mcp-config", "--no-chrome", "--disable-slash-commands", "--permission-mode",
-            "dontAsk", "--tools", "--allowedTools", "--disallowedTools", "--settings",
+            "dontAsk", "--tools", "--allowedTools", "--disallowedTools", "--settings", "--add-dir",
             "--json-schema", "--model", "--resume", *(["--fork-session"] if resume else [])])
         # --max-turns is documented but hidden from --help. An invalid value is rejected while
         # parsing arguments, i.e. before any model call, and tells us whether it is known.

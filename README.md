@@ -77,7 +77,7 @@ cp examples/config.toml ~/.config/ai-orchestrator/projem.toml
    parametreleri doldurur.
 4. `[[gate]]`: dokuz yayın kategorisinin her biri için ya kontrol ya da `not_applicable` gerekçesi.
 5. `product_acceptance`, `out_of_scope`, `allowed_paths`, `autonomous_risk`: Codex'in tek başına karar
-   verebileceği alanın sınırları.
+   verebileceği alanın sınırları. `product_authority = "delegated"` bu alandaki ürün ve teknik kararları ona bırakır.
 6. Araçlarınız ev dizinindeyse (`~/.nvm` gibi) `readonly_paths` içine yazın. Sonra `enable_real_adapters = true` yapın.
 
 ```bash
@@ -189,6 +189,23 @@ python3 -m orchestrator list
 
 Çıkış kodları: `0` tamam, `2` hata, `3` duraklatıldı, `4` engellendi, `5` insan gerekli.
 
+### Süren bir çalışmanın yetkilerini değiştirme
+
+Yapılandırma dosyasını düzenlemek süren çalışmayı etkilemez. Yeni yetkiler yeni bir **zarf sürümü** olarak onaylanır;
+dal, worktree, commit'ler, oturumlar, görev geçmişi ve kota kayıtları aynen kalır:
+
+```bash
+python3 -m orchestrator verify-isolation --config ~/.config/ai-orchestrator/projem-v2.toml
+python3 -m orchestrator amend --run RUN_ID --config ~/.config/ai-orchestrator/projem-v2.toml --reason "test veritabanı"
+python3 -m orchestrator show --run RUN_ID      # eskisiyle farkı ve yeni yetkileri gösterir
+python3 -m orchestrator approve --run RUN_ID
+python3 -m orchestrator resume --run RUN_ID --detach
+```
+
+`amend` yalnızca öneridir; onaya kadar hiçbir şey değişmez. Onay gösterilen sürümün hash'ine bağlıdır ve her sürüm bir
+öncekinin hash'ini taşır. Doğrulama komutları değiştiyse bitmiş görevler kodları korunarak **yeniden doğrulanır**; eski
+sonuç yeni kontrolün kanıtı sayılmaz. Güvenlik ayarı değiştiyse `verify-isolation` ve `smoke` yinelenmelidir.
+
 ### Bilgisayar yeniden başlarsa veya süreç çökerse
 
 Kendiliğinden yeniden açılmaz. `resume` yeterlidir: alınmış ama uygulanmamış yanıtlar diskten okunur (yeniden
@@ -264,10 +281,16 @@ python3 -m orchestrator run --run RUN_ID --max-tasks 1
 
 - **Yetki:** Onayladığınız amaç, yollar, komutlar, kapılar ve sınırlar tek hash'e bağlanır ve değişmez. Codex bunun
   içinde görev ekleyebilir, bölebilir, sıralayabilir; her değişiklik gerekçesiyle ayrı bir plan revizyonu olur.
-  Yeni ürün özelliği, ücretli servis, ağ, üretim ve push kararları her zaman size sorulur; yeni bağımlılık da,
-  `allow_dependency_changes = true` yapmadıysanız.
+  Yeni ürün özelliği, ücretli servis, gerçek kimlik bilgisi, yıkıcı işlem, üretim ve push kararları her zaman size
+  sorulur; ağ, izin ve yeni bağımlılık da, `delegated_requires` ile Codex'e bırakmadıysanız. Yetki devri zarfı
+  genişletmez: yalnızca zarfta tanımlı komut, servis ve siteler kullanılabilir.
+- **Danışma:** Codex bir kararda Claude'un görüşünü isteyebilir (`CONSULT`). Claude salt okunur yanıtlar; kararı Codex
+  verir ve gerekçesiyle kaydeder.
 - **Görev:** Claude bitti dese de kapsam denetimi ve gerçek testler geçmeden commit atılmaz. En fazla 3 deneme; sonra
-  yarım iş `refs/orchestrator/RUN_ID/...` altında saklanır, Codex'e bir kez danışılır, bağımsız görevler sürer.
+  yarım iş `refs/orchestrator/RUN_ID/...` altında saklanır, Codex'e bir kez danışılır, bağımsız görevler sürer. Görev
+  yeniden açılınca saklanan iş yeni commit'lerin üzerine birleştirilir; çakışırsa uygulanmaz, Claude'a yeri gösterilir.
+- **Eksik kanıt:** Kodu biten ama kanıtı eksik görev `BLOCKED` ile bekletilebilir. Engel kalkınca yeniden yazılmaz,
+  yalnızca yeniden doğrulanır ve incelenir.
 - **İnceleme kapısı:** Başka kilometre taşına bağlı görev, o taş Codex'ten PASS almadan başlamaz.
 - **Kota:** Yapay çağrı/token sınırı yoktur. 5 saatlik veya haftalık kota dolunca durum diske yazılır, bildirilen
   yenilenme saatinden sonra aynı oturum ve aynı işle sürülür; bu bir deneme sayılmaz. Saat bildirilmezse 30 dk → 6 saat
@@ -278,7 +301,7 @@ python3 -m orchestrator run --run RUN_ID --max-tasks 1
   aynı hata yinelenirse durur ve size bırakır.
 
 Dosyalar: `~/.local/state/ai-orchestrator/RUN_ID/` (0700) içinde `state.json`, `events.jsonl`, `approved-plan.json`,
-`plan-revisions/`, `ledger.json`, `morning-report.md`, `NEXT_LEVEL.md`, `logs/`, `handoffs/`, `quarantine/`. Konum
+`plan-revisions/`, `envelopes/`, `evidence/` (ekran görüntüleri), `ledger.json`, `morning-report.md`, `NEXT_LEVEL.md`, `logs/`, `handoffs/`, `quarantine/`. Konum
 `--state-root` veya `AI_ORCHESTRATOR_STATE` ile değişir; oturum sahipliği ve kota paylaşımı için **bütün çalışmalar
 aynı konumu kullanmalıdır**. V2 çalışmaları ilk yazmada yükseltilir, eski durum `state.v1.json` olarak kalır.
 
@@ -288,8 +311,18 @@ aynı konumu kullanmalıdır**. V2 çalışmaları ilk yazmada yükseltilir, esk
 
 - Test ve kurulum komutları `bwrap` içinde çalışır: sistem ve Git verisi salt okunur, `/home`, `/run`, `/tmp` gizli, ağ
   kapalı (`[[setup]] network = true` hariç). Her çalıştırmadan önce yalıtım sınanır.
-- Claude süreci de `bwrap` içindedir: asıl depoyu, ana dizini ve denetleyici durumunu göremez; Bash, web ve MCP
-  araçları yoktur. Sürecin ağı API için açıktır; yerel ağ servisleri de süreçten erişilebilir kalır. Giriş için Claude
+- `services` ve `hosts` ağı açmaz: komut yalnızca denetleyicideki bir geçide bağlanır. Geçit tanımlı `127.0.0.1`
+  portlarını ve tanımlı adların 443 portunu açar; yerel ağ adresine çözülen adları, düz HTTP'yi ve başka veritabanı
+  adlarını reddeder. İçeriği denetlemez: izinli bir siteye veri gönderilebilir. Veritabanı filtresi bağlantı anındadır;
+  yetkili bir rol bağlandıktan sonra sunucuda başka işler yapabilir. Yalnızca geliştirme sunucusu tanımlayın.
+- Android işlemleri sabit listedir (`device-install`, `device-screenshot`, `device-tap`, `device-location` …) ve yalnızca
+  tanımlı emülatör ile uygulama için yapılır. Modeller `adb` çalıştıramaz.
+- `asset-download` lisansı asset'in kendi sayfasında arar (CC0, CC BY 4.0, OFL 1.1), kaynağı dosyanın yanına yazar.
+  Bu bir metin eşleşmesidir, hukuki inceleme değildir.
+- **Worktree'den çalıştırdığınız sunucular (Metro, `tsx watch`, Vite) modelin yazdığı kodu yalıtımın dışında çalıştırır.**
+  Metro, `app.json` eklentilerini, Babel ayarlarını ve npm paketlerini sizin haklarınızla yürütür.
+- Claude süreci de `bwrap` içindedir: asıl depoyu, ana dizini ve denetleyici durumunu göremez; Bash ve MCP araçları
+  yoktur, web yalnızca `web_domains` ile açılır. Sürecin ağı API için açıktır; yerel ağ servisleri de süreçten erişilebilir kalır. Giriş için Claude
   yapılandırma dizini sürece görünür, başka projelerin oturumları görünmez.
 - Codex'in **çalıştırdığı komutlar** bir izin profiliyle yalnızca worktree'yi okuyabilir, yazamaz ve ağa çıkamaz.
   Codex **sürecinin kendisi** ayrıca kapsüllenmez, çünkü iç içe sandbox bu sistemde çalışmıyor; süreç kullanıcınızın
@@ -297,14 +330,14 @@ aynı konumu kullanmalıdır**. V2 çalışmaları ilk yazmada yükseltilir, esk
 - `readonly_paths` ve `agent_readonly_paths` ile tanımlanan yolların yazılamadığı her ön kontrolde ve
   `verify-isolation` sırasında gerçek ama zararsız bir yazma denemesiyle sınanır.
 - `agent_isolation = "none"` ile duman testi yapılamaz, dolayısıyla gözetimsiz çalışma da başlatılamaz.
-- `allowed_registries` yalnızca önizlemede gösterilir; ağ düzeyinde zorlanmaz.
+- `allowed_registries` yalnızca önizlemede gösterilir; ağ düzeyinde zorlanmaz. Zorlanan sınır `hosts` listesidir.
 - Git'in yok saydığı beklenmeyen dosyalar `quarantine/` altına taşınır; silinmez.
 - Loglardaki gizli bilgiler kalıplarla maskelenir; bu en iyi çabadır, garanti değildir.
 - Kota hesabı eşlemesi Codex'te giriş diziniyle (`CODEX_HOME`) yapılır.
 
 ### CLI notları
 
-Codex CLI 0.179.0 ve Claude Code 2.1.357 ile sınandı. `claude --max-turns` resmi belgelerde vardır ama `--help`
+Codex CLI 0.180.0 ve Claude Code 2.1.358 ile sınandı. `claude --max-turns` resmi belgelerde vardır ama `--help`
 çıktısında görünmez; `preflight` bunu geçersiz bir değerle, model çağrısı yapmadan sınar. Bir sürüm gerekli
 parametreyi desteklemiyorsa çalışma başlamaz.
 

@@ -59,6 +59,8 @@ class TaskState:
     pending_requests: list[dict] = field(default_factory=list)   # asked for by the worker, not yet run
     command_results: str = ""        # answer to the worker's last command request
     needs_permission: str = ""       # operation the envelope does not allow; only a human can add it
+    held: bool = False               # BLOCKED although its commits passed: checked again when released
+    restored_ref: str = ""           # archived_ref whose content was already put back into the worktree
 
 
 @dataclass
@@ -185,6 +187,13 @@ class RunState:
     isolation: str = ""                      # how the model processes of the last run were confined
     ignored_baseline: dict[str, str] = field(default_factory=dict)
     finished_ignored: dict[str, str] | None = None   # the same at the moment the run was finished
+    envelopes: list[dict] = field(default_factory=list)      # approved versions after the first: {hash, by, at, reason}
+    pending_envelope: str | None = None                      # proposed next version, waiting for the operator
+    installed: dict[str, str] = field(default_factory=dict)  # setup id -> fingerprint of the files it was run for
+    autonomy_rounds: int = 0                                 # how often the architect was asked to open blocked work
+    autonomy_mark: str = ""                                  # HEAD and revision of the last such answer
+    consults: list[dict] = field(default_factory=list)       # architect's questions to the developer
+    evidence: list[dict] = field(default_factory=list)       # screenshots taken on the device
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -307,6 +316,8 @@ class RunStore:
         self.handoffs = self.dir / "handoffs"
         self.revisions = self.dir / "plan-revisions"
         self.results = self.dir / "results"
+        self.envelopes = self.dir / "envelopes"
+        self.evidence = self.dir / "evidence"
         self.imports = self.dir / "imports"
         self.quarantine = self.dir / "quarantine"
         self.ledger_file = self.dir / "ledger.json"
@@ -319,8 +330,12 @@ class RunStore:
         self.ensure_dirs()
 
     def ensure_dirs(self) -> None:
-        for path in (self.logs, self.handoffs, self.revisions, self.results, self.imports, self.quarantine):
+        for path in (self.logs, self.handoffs, self.revisions, self.results, self.imports, self.quarantine,
+                     self.envelopes, self.evidence):
             private_dir(path)
+
+    def envelope_file(self, version: int) -> Path:
+        return self.envelopes / f"{version:04d}.json"
 
     def save(self, state: RunState) -> None:
         old = self.dir / "state.v1.json"

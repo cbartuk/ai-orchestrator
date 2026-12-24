@@ -16,6 +16,7 @@ from .state import RunState, canonical_hash
 
 OPEN = ("PENDING", "IMPLEMENTING", "NEEDS_REPAIR", "AWAITING_DECISION", "BLOCKED")
 DONE = ("VERIFIED", "REVIEWED")
+MAX_CONSULTS = 20   # per run
 _SPEC = ("id", "title", "description", "dependencies", "allowed_paths", "acceptance_criteria", "verification_ids",
          "risk", "risk_flags")
 
@@ -66,6 +67,8 @@ def evaluate(plan: dict, payload: dict, st: RunState, config: Config, git: Git) 
     for decision in fresh:
         if not decision["rationale"].strip():
             out.problems.append(f"{decision['decision_id']}: rationale is empty")
+        elif problem := _own_decision(decision, config):
+            out.problems.append(f"{decision['decision_id']}: {problem}")
         elif question := _needs_human(decision, config):
             out.questions.append(f"[{decision['decision_id']}] {question}")
         else:
@@ -81,12 +84,37 @@ def evaluate(plan: dict, payload: dict, st: RunState, config: Config, git: Git) 
     return out
 
 
+def human_categories(config: Config) -> list[str]:
+    """What still needs the operator. The rest was delegated, or is enforced by the envelope anyway."""
+    return [c for c in HUMAN_ONLY if c not in config.delegated_requires]
+
+
+def settled(question: str, config: Config) -> bool:
+    """Whether everything that this recorded question asks for is now approved or delegated. When in doubt: no."""
+    asked, reason, _ = question.partition(" Gerekçe: ")
+    named = {c for c, label in HUMAN_ONLY.items() if label in asked}
+    reserved = set(human_categories(config)) - ({"NEW_DEPENDENCY"} if config.allow_dependency_changes else set())
+    return bool(reason and named) and not named & reserved and "özerk sınır" not in asked
+
+
+def _own_decision(decision: dict, config: Config) -> str | None:
+    """With delegated authority a question to the operator must name a reason that is really theirs."""
+    if config.product_authority != "delegated" or decision["type"] != "HUMAN_REQUIRED" \
+            or decision["human_category"] in human_categories(config):
+        return None
+    return (f"HUMAN_REQUIRED with human_category {decision['human_category']} is yours to decide: the operator delegated "
+            "product, design, balance, technical and tooling decisions inside the current vision. Decide it, state the "
+            f"reason, and go on. Only these need the operator: {', '.join(human_categories(config))}")
+
+
 def _needs_human(decision: dict, config: Config) -> str | None:
     if decision["type"] == "HUMAN_REQUIRED":
-        return f"{decision['rationale']} (görevler: {', '.join(decision['task_ids']) or '-'})"
+        label = HUMAN_ONLY.get(decision["human_category"])
+        return (f"{label}. Gerekçe: " if label else "") + \
+            f"{decision['rationale']} (görevler: {', '.join(decision['task_ids']) or '-'})"
     for task in decision["tasks"]:
-        reasons = [HUMAN_ONLY[r] for r in task["requires"]
-                   if not (r == "NEW_DEPENDENCY" and config.allow_dependency_changes)]
+        reasons = [HUMAN_ONLY[r] for r in task["requires"] if r not in config.delegated_requires
+                   and not (r == "NEW_DEPENDENCY" and config.allow_dependency_changes)]
         if RISKS.index(task["risk"]) > RISKS.index(config.autonomous_risk):
             reasons.append(f"risk={task['risk']} (özerk sınır {config.autonomous_risk})")
         if reasons:
@@ -124,7 +152,9 @@ class _Batch:
             if self._spec(tid) is None or state is None:
                 self._bad(decision, f"unknown task {tid}")
             elif state.status not in allowed:
-                self._bad(decision, f"task {tid} is {state.status}; allowed: {', '.join(allowed)}")
+                self._bad(decision, f"task {tid} is {state.status}; {decision['type']} accepts: {', '.join(allowed)}"
+                          + (". Finished work is sent back with REJECT, or held with BLOCKED while something other "
+                             "than its code is missing" if state.status in DONE else ""))
             else:
                 continue
             return []
@@ -204,6 +234,10 @@ class _Batch:
             tried = state.total_attempts > 0 or state.status in ("BLOCKED", "AWAITING_DECISION")
             if tried and not self._replannable(decision, tid):
                 return
+            if state.held and all(old[k] == new[k] for k in ("description", "acceptance_criteria", "allowed_paths")):
+                old.update({k: new[k] for k in _SPEC})
+                self.out.effects.append(("release", tid, decision["rationale"]))  # only the evidence was missing
+                continue
             old.update({k: new[k] for k in _SPEC})
             self.out.effects.append(("replan" if tried else "update", tid, decision["rationale"]))
 
@@ -271,11 +305,19 @@ class _Batch:
 
     def reject(self, decision: dict) -> None:
         for tid in self._targets(decision, DONE):
-            self.out.effects.append(("reject", tid, decision["rationale"]))
+            if self._replannable(decision, tid):
+                self.out.effects.append(("reject", tid, decision["rationale"]))
 
     def accept(self, decision: dict) -> None:
         self._targets(decision, DONE)  # recorded only: the review gate itself is not a model decision
 
     def blocked(self, decision: dict) -> None:
-        for tid in self._targets(decision, OPEN):
-            self.out.effects.append(("block", tid, decision["rationale"]))
+        """Finished work can be held as well, e.g. because evidence for it cannot be produced yet."""
+        for tid in self._targets(decision, OPEN + DONE):
+            self.out.effects.append(("hold" if self.st.tasks[tid].status in DONE else "block", tid,
+                                     decision["rationale"]))
+
+    def consult(self, decision: dict) -> None:
+        if len(self.st.consults) + sum(e[0] == "consult" for e in self.out.effects) >= MAX_CONSULTS:
+            return self._bad(decision, f"all {MAX_CONSULTS} consultations of this run are used; decide yourself")
+        self.out.effects.append(("consult", decision["decision_id"], decision["rationale"]))
