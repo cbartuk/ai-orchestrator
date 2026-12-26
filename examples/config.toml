@@ -72,9 +72,11 @@ host_generated = []                   # sizin açık tuttuğunuz geliştirme sun
 # --- Araştırma ve assetler ---
 web_domains = []                      # Claude'un okuyabileceği resmi belge siteleri, örn. ["docs.expo.dev"]
 codex_web_search = "disabled"         # disabled | cached | live
+claude_web_search = false             # true: Claude'un WebSearch aracı; arama metni sağlayıcıya gider
 reference_skills = []                 # düz metin olarak okunabilen skill dizinleri; içlerindeki betikler çalıştırılmaz
 asset_hosts = []                      # "asset-download" işleminin erişebileceği siteler, örn. ["ambientcg.com"]
 asset_paths = []                      # indirilen assetlerin konabileceği yollar, örn. ["assets/**"]
+image_paths = []                      # Codex'in yerleşik aracıyla ürettiği görsellerin konabileceği yollar; boş = kapalı
 
 # --- Android emülatörü. Boş serial = kapalı. Modeller adb'ye erişmez; denetleyici sabit "device-*" işlemlerini yapar ---
 android_serial = ""                   # yalnızca emülatör, örn. "emulator-5554"
@@ -106,6 +108,8 @@ allowed_registries = []               # yalnızca belge/önizleme amaçlıdır; 
 #: id = "test-db"
 #: address = "127.0.0.1:5432"
 #: postgres_database = "app_test"
+# İsteğe bağlı: servisi kullanan her komuttan önce denetleyicinin çalıştıracağı sabit yedek komutu.
+#: backup = ["docker", "exec", "dev-db", "pg_dump", "-U", "app", "-Fc", "app_test"]
 
 # Doğrulama komutları. En az bir tane zorunludur. always = true: her görevden sonra çalışır.
 [[verification]]
@@ -156,6 +160,7 @@ always = true
 #: argv = ["yarn", "prettier", "--write", "{file}"]
 #: params = { file = "path" }
 #: writes = ["src/**"]
+# committed = ["src/**"]              # isteğe bağlı: bu yollarda commit edilmemiş değişiklik varken komut reddedilir
 
 # Yayın kapıları. Devralma (import) akışında RELEASE_READY için dokuz kategorinin HER BİRİ gerekir:
 # functional, build, typecheck, lint, unit, integration, e2e, security, performance.

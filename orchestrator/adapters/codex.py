@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Callable
 
 from ..errors import ConfigError, PolicyError
+from ..images import session_folder
 from ..policy import Config, agent_env
 from ..process import ProcessResult, run_process
 from ..quota import PROTOCOL, TIMEOUT, ErrorInfo, classify
@@ -40,6 +41,13 @@ class CodexAdapter:
         binary = Path(found).resolve()
         return binary.parent.parent if binary.suffix == ".js" else binary.parent
 
+    def _home(self) -> Path:
+        return Path(self.env.get("CODEX_HOME") or os.path.join(self.env.get("HOME", ""), ".codex"))
+
+    def image_folder(self, session_id: str) -> Path | None:
+        """Where the CLI stores the pictures of one conversation. For the controller only."""
+        return session_folder(self._home(), session_id)
+
     def _permissions(self, request: AgentRequest) -> list[str]:
         if self.config.agent_isolation == "none":
             return ["--sandbox", "read-only"]
@@ -58,6 +66,8 @@ class CodexAdapter:
         args = [self.config.codex_bin, "exec", *self._permissions(request), "--json", "--color", "never",
                 "--ignore-rules", "-c", 'approval_policy="never"', "-c", f'web_search="{self.config.codex_web_search}"',
                 "-c", "features.multi_agent=false"]
+        if self.config.image_paths:
+            args += ["-c", "features.image_generation=true"]
         if not request.resume_session:
             args.append("--no-subagents")  # refused together with resume and fork
         if self.config.codex_ignore_user_config:
@@ -82,9 +92,8 @@ class CodexAdapter:
                 require_flags(f"codex exec {sub}", text, ["SESSION_ID", "--output-schema", "--json"])
         code, status = cli_output([self.config.codex_bin, "login", "status"])
         # The CLI does not print the account, and auth.json is not ours to read: one login per CODEX_HOME.
-        home = self.env.get("CODEX_HOME") or os.path.join(self.env.get("HOME", ""), ".codex")
         return {"version": version.strip(), "subscription": code == 0 and "ChatGPT" in status,
-                "account": account_id("codex", os.path.realpath(home))}
+                "account": account_id("codex", os.path.realpath(self._home()))}
 
     def run(self, request: AgentRequest, should_stop: Callable[[], bool]) -> AgentResult:
         def on_line(line: str) -> None:

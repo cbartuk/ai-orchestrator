@@ -318,6 +318,8 @@ class RunStore:
         self.results = self.dir / "results"
         self.envelopes = self.dir / "envelopes"
         self.evidence = self.dir / "evidence"
+        self.images = self.dir / "generated-images"     # accepted pictures of the architect, readable by both models
+        self.backups = self.dir / "service-backups"
         self.imports = self.dir / "imports"
         self.quarantine = self.dir / "quarantine"
         self.ledger_file = self.dir / "ledger.json"
@@ -331,7 +333,7 @@ class RunStore:
 
     def ensure_dirs(self) -> None:
         for path in (self.logs, self.handoffs, self.revisions, self.results, self.imports, self.quarantine,
-                     self.envelopes, self.evidence):
+                     self.envelopes, self.evidence, self.images, self.backups):
             private_dir(path)
 
     def envelope_file(self, version: int) -> Path:

@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
@@ -485,6 +486,23 @@ class InstalledClis(unittest.TestCase):
                 self.assertTrue(result["ok"], (name, result))
                 self.assertTrue(result["checks"]["tanımlı salt okunur yollar okunabiliyor, yazılamıyor"])
             self.assertEqual(os.listdir(tmp), [])
+
+    def test_rehearsal_with_research_tools(self):
+        for name, result in verify_isolation(Config(claude_web_search=True, codex_web_search="live", image_paths=["art/**"],
+                                                    web_domains=["nodejs.org"])).items():
+            self.assertTrue(result["ok"], (name, result))
+
+    def test_more_web_access_than_approved_is_noticed(self):
+        """Negative control: the CLIs get live search although the configuration does not allow any."""
+        def wider(original):
+            return lambda adapter, request: original(type(adapter)(replace(
+                adapter.config, claude_web_search=True, codex_web_search="live"), env=adapter.env, **(
+                    {"extra": adapter.extra} if adapter.name == "codex" else {})), request)
+        with mock.patch.object(ClaudeAdapter, "argv", wider(ClaudeAdapter.argv)), \
+                mock.patch.object(CodexAdapter, "argv", wider(CodexAdapter.argv)):
+            result = verify_isolation(Config())
+        self.assertFalse(result["claude"]["checks"]["web araması kapalı"], result["claude"])
+        self.assertFalse(result["codex"]["checks"]["web araması onaylanan kipte: disabled"], result["codex"])
 
     def test_writable_declared_path_is_noticed(self):
         """Negative control: the rehearsal must fail if declared paths can be written."""

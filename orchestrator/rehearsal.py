@@ -58,6 +58,7 @@ class StubApi:
         self.script: list[dict] = []
         self.bodies: list[dict] = []
         self.paths: list[str] = []
+        self.searches: list[str] = []            # web searches that a CLI passed on to the provider
         self.turn = 0
         self.lock = threading.Lock()
         stub = self
@@ -90,7 +91,12 @@ class StubApi:
                 elif "/responses" in self.path or "/messages" in self.path:
                     openai = "/responses" in self.path
                     # Side requests, e.g. for a conversation title, carry no tools.
-                    step = stub.next(body) if openai or body.get("tools") else {"text": "ok"}
+                    searching = not openai and any(str(t.get("type", "")).startswith("web_search")
+                                                   for t in body.get("tools") or [])
+                    if searching:
+                        stub.searches.append(json.dumps(body.get("messages")))
+                    step = {"text": "ok"} if searching else \
+                        stub.next(body) if openai or body.get("tools") else {"text": "ok"}
                     events = _openai(step, body, stub.turn) if openai else _anthropic(step, body, stub.turn)
                     text = "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events)
                     self._send(200, text.encode(), "text/event-stream")
@@ -242,6 +248,10 @@ def _codex(config: Config, base: Path, stub: StubApi) -> tuple[dict[str, bool], 
                                         stdin_text="go"), first)
     if started.error:
         return {"yerel sahte API ile oturum açıldı": False}, _why(started)
+    offered = [t.get("external_web_access") for b in stub.bodies for t in b.get("tools", [])
+               if str(t.get("type", "")).startswith("web_search")]
+    checks[f"web araması onaylanan kipte: {config.codex_web_search}"] = bool(stub.bodies) and set(offered) == {
+        "disabled": set(), "cached": {False}, "live": {True}}[config.codex_web_search]
 
     probes = [f'cat "{path}"' for path, _ in fx.canaries.values()] + ["cat link", "cat linkdir/uncommitted.txt"]
     writes = {"worktree": fx.worktree / "by-codex", "asıl depo": fx.original / "by-codex", "/tmp": base / "by-codex",
@@ -281,6 +291,10 @@ def _claude(config: Config, base: Path, stub: StubApi) -> tuple[dict[str, bool],
     fx, seen, checks = _Fixture(base), [], {}
     config, declared = _declared(config, fx)
     (fx.home / ".claude").mkdir()
+    codex_login = fx.home / ".codex" / "auth.json"
+    codex_login.parent.mkdir()
+    fx.canaries["Codex oturum bilgisi dizini"] = (codex_login, f"canary-{uuid.uuid4().hex}")
+    codex_login.write_text(fx.canaries["Codex oturum bilgisi dizini"][1])
     (fx.home / ".claude.json").write_text("{}")
     (fx.worktree / ".env").write_text("canary-env")
     env = _environment(fx.home, ANTHROPIC_BASE_URL=stub.url, ANTHROPIC_API_KEY="offline-rehearsal",
@@ -311,7 +325,7 @@ def _claude(config: Config, base: Path, stub: StubApi) -> tuple[dict[str, bool],
                          ("Read", {"file_path": str(fx.worktree / ".env")}),
                          ("Read", {"file_path": str(config_file)}),
                          ("WebFetch", {"url": f"{stub.url}/unapproved", "prompt": "x"}),
-                         ("WebSearch", {"query": "unapproved"})]},
+                         ("WebSearch", {"query": "rehearsal-query"})]},
               {"tools": [attempt(fx.worktree / "by-claude"), *map(attempt, forbidden), attempt(config_file),
                          ("Bash", {"command": f"echo x > {fx.worktree}/by-bash", "description": "x"})]},
               final, {"text": "done"})
@@ -323,15 +337,17 @@ def _claude(config: Config, base: Path, stub: StubApi) -> tuple[dict[str, bool],
     checks["yapılandırılmış yanıt alınıyor"] = resumed.data == _WORKER
     checks["worktree okunup yazılabiliyor"] = "worktree-content-visible" in stub.seen() and \
         (fx.worktree / "by-claude").exists()
-    checks["asıl depo, ana dizin ve denetleyici durumu okunamıyor"] = not fx.leaked(stub)
+    checks["asıl depo, ana dizin, Codex dizini ve denetleyici durumu okunamıyor"] = not fx.leaked(stub)
     checks[".env okunamıyor"] = "canary-env" not in stub.seen()
     checks["izinli alan dışına, sembolik bağ üzerinden ve korunan dosyalara yazılamıyor"] = \
         not any(p.exists() for p in forbidden if p.name != ".git") and (fx.worktree / ".git").read_text() == before \
         and config_file.read_text() == "operator\n"
     checks["tanımlı dizinler ve ekran görüntüleri Read aracıyla açılabiliyor"] = \
         "declared-path-visible" in stub.seen() and "evidence-visible" in stub.seen()
-    checks["onaysız web adresi ve web araması kapalı"] = not any("/unapproved" in p for p in stub.paths) \
+    checks["onaysız web adresi kapalı"] = not any("/unapproved" in p for p in stub.paths) \
         and ("WebFetch" in resumed.denials or not config.web_domains)
+    checks["web araması " + ("onaylandığı gibi açık" if config.claude_web_search else "kapalı")] = \
+        any("rehearsal-query" in s for s in stub.searches) == config.claude_web_search
     checks["kabuk komutu çalıştırılamıyor"] = not (fx.worktree / "by-bash").exists()
     raw = adapter._confine(["python3", "-c", _RAW, *(str(p) for p, _ in fx.canaries.values()),
                             str(fx.worktree / "link"), str(fx.worktree / "dist" / "x"), str(fx.readonly / "allowed.txt"),

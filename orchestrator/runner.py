@@ -5,6 +5,7 @@ import json
 import os
 import random
 import socket
+import subprocess
 import threading
 import time
 import traceback
@@ -12,12 +13,13 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable
 
-from . import broker, decisions, envelope, gates, ignored, ledger, prompts, quota
+from . import broker, decisions, envelope, gates, ignored, images as handover, ledger, prompts, quota
 from .adapters.base import Adapter, AgentRequest, AgentResult, Isolation
 from .android import Device
 from .errors import (ApprovalError, Interrupted, LockError, NeedsHuman, OrchestratorError,
                      PolicyError, StateError)
-from .gateway import Gateway, cache_dir
+from ._image import IMAGES
+from .gateway import IMAGE, Gateway, cache_dir
 from .gitops import Git
 from .plan import bundle_hash, make_bundle, normalise, plan_problems, untraced_lines
 from .policy import RISKS, Command, Config, command_env, command_limits, matches, path_violation
@@ -35,6 +37,7 @@ RETRYABLE = (quota.PROTOCOL, quota.TIMEOUT, quota.TURN_LIMIT)
 MAX_CONTINUATIONS = 20
 MAX_REQUESTS = 10
 MAX_IMAGES = 6
+BACKUP_TIMEOUT = 300
 SERVICE_WAIT = 120                       # seconds to wait for a local service that does not answer
 HIDDEN_ACTION = ("Dosyaları inceleyip eski haline getirin, sonra: python -m orchestrator resume --run {run} . Kapıların ve "
                  "kabulün yeniden yapılması için: python -m orchestrator resume --run {run} --retry-blocked")
@@ -75,6 +78,7 @@ class Runner:
         self._halt = ""                      # reason to stop once the current result is applied
         self._journal: Path | None = None    # result file to drop once its effects are saved
         self._passed: dict[tuple[str, str], dict] = {}   # (tree, check id) -> passing result
+        self._seen_pictures: set[tuple[str, str]] = set()
         self.envelope_hash = state.approved_plan_hash
         for name in ("codex", "claude"):
             state.providers.setdefault(name, ProviderState(name))
@@ -284,6 +288,7 @@ class Runner:
         self._use_plan(record["plan"])
 
     def _run_body(self) -> None:
+        self.store.ensure_dirs()
         st = self.state
         self.load_approved_plan()
         self._reconcile()
@@ -729,7 +734,8 @@ class Runner:
         request = AgentRequest(
             op.split(":")[0], prompt, worktree, schema, timeout, base, resume, fork, read_only,
             Isolation(self.git.common_dir(), [Path(st.repo), self.store.dir.parent], self._read_only_paths(),
-                      [self.store.evidence] if self.config.android_serial else []),
+                      ([self.store.evidence] if self.config.android_serial else [])
+                      + ([self.store.images] if self.config.image_paths else [])),
             images or [],
             on_session=self._session_seen(provider, flight, resume, fork),
             on_spawn=lambda identity: self._flight(proc=identity),
@@ -912,7 +918,7 @@ class Runner:
         session = st.sessions.get("claude")
         same_talk = bool(resume) if session is None else bool(session.active_id) and not session.rollover
         prompt = prompts.commands_done(tid, task.command_results) if task.command_results and same_talk \
-            else prompts.implement(spec, task, st, self.plan, bool(st.partial), self.config)
+            else prompts.implement(spec, task, st, self.plan, bool(st.partial), self.config) + self._pictures()
         result = self._call("claude", f"implement:{tid}", prompt, "worker-result",
                             self.config.worker_timeout_seconds, tid, resume)
         error = result.error
@@ -975,7 +981,7 @@ class Runner:
                 self._block(tid)
         elif data["status"] == "BLOCKED":
             self._give_up(tid, f"Worker BLOCKED: {task.worker_summary}")
-        elif bad := sorted(set(result.denials) - {"Read", "Glob", "Grep"}):
+        elif bad := sorted(set(result.denials) - {"Read", "Glob", "Grep", "WebFetch", "WebSearch"}):
             # Refused reads are harmless; a refused change means the result is incomplete.
             self._attempt_failed(tid, f"Permission denied for tools {bad}. Work within the allowed "
                                       "tools and paths.")
@@ -1227,12 +1233,22 @@ class Runner:
         self._save()
         if command.device:
             return self._on_device(command, base, tid)
+        if command.committed and (dirty := [
+                path for _, _, path in self.git.changes(self.git.tree_of(st.head), self.git.snapshot())
+                if any(matches(path, p) for p in command.committed)]):
+            return self._no_result(command, base, "Refused: this profile only runs committed, verified code, but these files "
+                                   f"differ from HEAD: {dirty[:30]}. Finish this task without it; a later task can run it.")
         if down := self._unreachable(command):
             return self._no_result(command, base, f"Yerel servis yanıt vermiyor: {down}")
+        if problem := self._back_up(command):
+            return self._no_result(command, base, f"Yedek alınamadığı için çalıştırılmadı: {problem}")
         with Gateway(command, self.config) as gate:
             mounts = gate.mounts()
             for name in command.caches:
                 mounts += ["--bind", str(cache_dir(name)), f"/run/cache/{name}"]
+            if command.id == handover.IMPORT:
+                mounts += ["--ro-bind", str(self.store.images), IMAGES,
+                           "--ro-bind", str(Path(__file__).with_name("_image.py")), IMAGE]
             argv = wrap(gate.argv(command.argv), worktree=root, cwd=cwd, git_dir=self.git.common_dir(),
                         config=self.config, network=command.network, extra=mounts)
             try:
@@ -1272,6 +1288,41 @@ class Runner:
                     self._check_stop()
                     time.sleep(2)
         return ""
+
+    def _back_up(self, command: Command) -> str:
+        """The operator's fixed backup command for every service that this command can change. Runs on the host, takes
+        nothing from the models, and its output stays in the run directory, which they cannot see."""
+        for service in (s for s in self.config.service if s.id in command.services and s.backup):
+            stamp = utcnow().strftime("%Y%m%dT%H%M%S%f")
+            path = self.store.backups / f"{stamp}-{service.id}.backup"
+            try:
+                with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as handle:
+                    done = subprocess.run(service.backup, stdin=subprocess.DEVNULL, stdout=handle, stderr=subprocess.PIPE,
+                                          timeout=BACKUP_TIMEOUT, cwd="/")
+                problem = done.stderr.decode("utf-8", "replace").strip()[-300:] or f"exit code {done.returncode}" \
+                    if done.returncode else "" if path.stat().st_size else "empty backup"
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                problem = str(exc)
+            if problem:
+                path.unlink(missing_ok=True)
+                self._log("backup", f"{service.id}: yedek alınamadı: {redact(problem)}", id=command.id)
+                return f"{service.id}: {redact(problem)}"
+            self._log("backup", f"{service.id}: {command.id} öncesi yedek alındı: {path.name}", id=command.id,
+                      file=path.name, bytes=path.stat().st_size)
+        return ""
+
+    def _pictures(self) -> str:
+        """Take over new pictures of the architect and tell the developer what there is."""
+        folder_of = getattr(self.adapters["codex"], "image_folder", None)
+        if not self.config.image_paths or folder_of is None:
+            return ""
+        since = parse_iso(self.state.created_at).timestamp()
+        for folder in filter(None, map(folder_of, self.state.providers["codex"].sessions)):
+            for name, about in handover.collect(folder, self.store.images, since):
+                if (name, about) not in self._seen_pictures:
+                    self._seen_pictures.add((name, about))
+                    self._log("image", f"Codex görseli {name}: {about}", file=name)
+        return prompts.pictures(self.store.images)
 
     def _no_result(self, command: Command, base: Path, reason: str) -> dict:
         """The check could not run at all, which says nothing about the code."""

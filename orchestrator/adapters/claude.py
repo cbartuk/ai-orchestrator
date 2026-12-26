@@ -1,5 +1,5 @@
-"""Claude Code CLI adapter: non-interactive worker with file tools only (no Bash; web pages only from the
-documentation sites in web_domains).
+"""Claude Code CLI adapter: non-interactive worker with file tools only (no Bash; web pages only from the sites in
+web_domains, web search only with claude_web_search).
 
 Commands are not run by Claude but requested in the structured result and executed by the controller's
 command broker. agent_isolation="strict" additionally puts the whole process into bubblewrap.
@@ -89,8 +89,10 @@ class ClaudeAdapter:
     def argv(self, request: AgentRequest) -> list[str]:
         names = READ_TOOLS + ([] if request.read_only else WRITE_TOOLS)
         web = [f"WebFetch(domain:{d})" for d in self.config.web_domains]
-        tools, allowed = ",".join(names + (["WebFetch"] if web else [])), ",".join(names + web)
-        denied = [t for t in DENIED_TOOLS if not (web and t == "WebFetch")]
+        search = ["WebSearch"] if self.config.claude_web_search else []
+        online = (["WebFetch"] if web else []) + search
+        tools, allowed = ",".join(names + online), ",".join(names + web + search)
+        denied = [t for t in DENIED_TOOLS if t not in online]
         extra = [str(p) for p in self._readable(request)]
         deny = [f"Read(**/{g})" for g in SECRET_GLOBS] + [f"Edit(**/{g})" for g in SECRET_GLOBS]
         for name in PROTECTED_NAMES:

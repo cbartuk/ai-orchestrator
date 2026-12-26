@@ -152,19 +152,25 @@ def envelope_lines(bundle: dict) -> list[str]:
                   v for k, v in HUMAN_ONLY.items() if k not in config.delegated_requires)]
     lines += [f"  Yerel servis {s.id}: {s.address}" + (f", yalnızca {s.postgres_database} veritabanı"
                                                        if s.postgres_database else "") for s in config.service]
+    lines += [f"  Servis {s.id}: her kullanımdan önce denetleyici şu sabit komutla yedek alır: {s.backup}"
+              for s in config.service if s.backup]
     lines += [f"  Dar ağ izni {c.id}: " + ", ".join([*c.hosts, *(f"servis {s}" for s in c.services)])
               for c in config.setup + config.verification + config.profile if c.hosts or c.services]
-    if config.web_domains or config.codex_web_search != "disabled":
+    if config.web_domains or config.codex_web_search != "disabled" or config.claude_web_search:
         lines.append(f"  Belge araştırması: Claude WebFetch {', '.join(config.web_domains) or 'kapalı'} | Codex web "
-                     f"araması: {config.codex_web_search}")
+                     f"araması: {config.codex_web_search} | Claude WebSearch: {'açık' if config.claude_web_search else 'kapalı'}")
     if config.asset_hosts:
         lines.append(f"  Ücretsiz asset indirme: {', '.join(config.asset_hosts)} → {', '.join(config.asset_paths)} "
                      "(lisans sayfası denetlenir, köken kaydı yazılır)")
+    if config.image_paths:
+        lines.append("  Codex görselleri: yalnızca abonelikteki yerleşik araç; denetleyici PNG dosyalarını çözüp doğrular, "
+                     f"image-import ile hedef: {', '.join(config.image_paths)}")
     if config.android_serial:
         lines.append(f"  Android: yalnızca {config.android_serial} üzerinde {config.android_package}; adb kabuğu modellere "
                      "verilmez, denetleyici sabit eylemler çalıştırır")
     for command in config.profile:
-        lines.append(f"  Komut profili {command.id}: {command.argv} parametreler={command.params}")
+        lines.append(f"  Komut profili {command.id}: {command.argv} parametreler={command.params}" + (
+            f" yalnızca commit edilmiş kodla: {', '.join(command.committed)}" if command.committed else ""))
     if config.gate:
         lines.append("  Yayın kapıları:")
         for gate in config.gate:

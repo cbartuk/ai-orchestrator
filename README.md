@@ -41,7 +41,8 @@ python3 -m orchestrator verify-isolation # kurulu CLI'ların yalıtımı ve otur
 ```
 
 Testler daha çabuk bitsin diye modüller ayrı terminallerde aynı anda çalıştırılabilir: `tests.test_units`,
-`tests.test_runner`, `tests.test_cli`, `tests.test_takeover`, `tests.test_management`, `tests.test_boundaries`.
+`tests.test_runner`, `tests.test_cli`, `tests.test_takeover`, `tests.test_management`, `tests.test_boundaries`,
+`tests.test_autonomy`, `tests.test_hardening`, `tests.test_capabilities`, `tests.test_docs`.
 
 `verify-isolation` ve `smoke` kayıtları, CLI sürümüne ve **güvenlikle ilgili etkin yapılandırmanın parmak izine**
 bağlıdır: izinler, erişilebilir yollar ve gerçek hedefleri, sandbox politikası, komut profilleri, CLI'ların konumu ve
@@ -89,7 +90,9 @@ python3 -m orchestrator verify-isolation --config ~/.config/ai-orchestrator/proj
 
 Geçici bir depoda, geçici bir oturumla çalışır; projelerinize ve oturumlarınıza dokunmaz. **Her komut iki gerçek çağrı
 yapar:** oturumu bir dizinde açar, worktree'den sürdürür; belleğin, kimliğin ve izin sınırlarının korunduğuna bakar.
-İlk çağrı dahil ikisi de yalnızca bu geçici depoyu gören yalıtımla başlar. Önce aynı yapılandırmayla
+Web araması, `web_domains` veya `image_paths` açıksa üçüncü bir çağrı bu araçları dener. Çalışıp çalışmadıkları
+`capabilities` altında bildirilir ve sonucu etkilemez; onaysız sitenin kapalı kalması ise zorunlu bir kontroldür.
+Çağrıların hepsi yalnızca bu geçici depoyu gören yalıtımla başlar. Önce aynı yapılandırmayla
 `verify-isolation` geçmiş olmalıdır; `agent_isolation = "none"` ile veya yalıtım kurulamazsa çağrı yapılmadan durur.
 
 ```bash
@@ -301,7 +304,7 @@ python3 -m orchestrator run --run RUN_ID --max-tasks 1
   aynı hata yinelenirse durur ve size bırakır.
 
 Dosyalar: `~/.local/state/ai-orchestrator/RUN_ID/` (0700) içinde `state.json`, `events.jsonl`, `approved-plan.json`,
-`plan-revisions/`, `envelopes/`, `evidence/` (ekran görüntüleri), `ledger.json`, `morning-report.md`, `NEXT_LEVEL.md`, `logs/`, `handoffs/`, `quarantine/`. Konum
+`plan-revisions/`, `envelopes/`, `evidence/` (ekran görüntüleri), `generated-images/`, `service-backups/`, `ledger.json`, `morning-report.md`, `NEXT_LEVEL.md`, `logs/`, `handoffs/`, `quarantine/`. Konum
 `--state-root` veya `AI_ORCHESTRATOR_STATE` ile değişir; oturum sahipliği ve kota paylaşımı için **bütün çalışmalar
 aynı konumu kullanmalıdır**. V2 çalışmaları ilk yazmada yükseltilir, eski durum `state.v1.json` olarak kalır.
 
@@ -317,12 +320,24 @@ aynı konumu kullanmalıdır**. V2 çalışmaları ilk yazmada yükseltilir, esk
   yetkili bir rol bağlandıktan sonra sunucuda başka işler yapabilir. Yalnızca geliştirme sunucusu tanımlayın.
 - Android işlemleri sabit listedir (`device-install`, `device-screenshot`, `device-tap`, `device-location` …) ve yalnızca
   tanımlı emülatör ile uygulama için yapılır. Modeller `adb` çalıştıramaz.
-- `asset-download` lisansı asset'in kendi sayfasında arar (CC0, CC BY 4.0, OFL 1.1), kaynağı dosyanın yanına yazar.
-  Bu bir metin eşleşmesidir, hukuki inceleme değildir.
+- `asset-download` lisansı asset'in kendi sayfasında arar (CC0, CC BY 3.0/4.0, OFL 1.1), kaynağı dosyanın yanına yazar.
+  Farklı lisanslar barındıran sitelerde (`opengameart.org`, `poly.pizza`, `game-icons.net`) yalnızca o asset'in lisans alanı
+  geçerlidir ve sayfa dosyaya bağlantı vermelidir. Bu bir metin eşleşmesidir, hukuki inceleme değildir.
+  Sitenin robots ve kullanım kuralları denetlenmez: `asset_hosts` içine yalnızca otomatik erişime izin veren siteleri yazın.
+- `image_paths` tanımlıysa Codex'in **abonelikteki yerleşik** görsel aracıyla ürettiği PNG'ler devredilir: denetleyici yalnızca
+  o oturumun görsel dizinini açar, her dosyayı baştan sona çözüp doğrular ve `generated-images/` altına kopyalar. Claude
+  `CODEX_HOME` dizinini görmez; `image-import` ile yalnızca `image_paths` altına, köken kaydıyla yerleştirir.
+  Küçültme ve WebP için sistemde `python3-pil` gerekir.
+- `claude_web_search` ve `codex_web_search` aramaları sağlayıcı üzerinden yapılır; arama metni makinenizden çıkar. Modellere
+  gizli bilgi yazmamaları söylenir, bu teknik olarak zorlanmaz.
+- `[[service]] backup`: denetleyici, servisi kullanan her komuttan önce bu sabit komutu **sizin haklarınızla** çalıştırır, çıktısını
+  `service-backups/` altına yazar; yedek alınamazsa komut çalışmaz. Eski yedekleri siz silersiniz. `[[profile]] committed`:
+  yazılan yollar HEAD'den farklıysa komut reddedilir; henüz denetlenmemiş kod o servise ulaşamaz. İkisi de kodun
+  yapacağı işi denetlemez, yalnızca geri dönüşü ve önceden doğrulanmış olmasını sağlar.
 - **Worktree'den çalıştırdığınız sunucular (Metro, `tsx watch`, Vite) modelin yazdığı kodu yalıtımın dışında çalıştırır.**
   Metro, `app.json` eklentilerini, Babel ayarlarını ve npm paketlerini sizin haklarınızla yürütür.
 - Claude süreci de `bwrap` içindedir: asıl depoyu, ana dizini ve denetleyici durumunu göremez; Bash ve MCP araçları
-  yoktur, web yalnızca `web_domains` ile açılır. Sürecin ağı API için açıktır; yerel ağ servisleri de süreçten erişilebilir kalır. Giriş için Claude
+  yoktur, web yalnızca `web_domains` ve `claude_web_search` ile açılır. Sürecin ağı API için açıktır; yerel ağ servisleri de süreçten erişilebilir kalır. Giriş için Claude
   yapılandırma dizini sürece görünür, başka projelerin oturumları görünmez.
 - Codex'in **çalıştırdığı komutlar** bir izin profiliyle yalnızca worktree'yi okuyabilir, yazamaz ve ağa çıkamaz.
   Codex **sürecinin kendisi** ayrıca kapsüllenmez, çünkü iç içe sandbox bu sistemde çalışmıyor; süreç kullanıcınızın

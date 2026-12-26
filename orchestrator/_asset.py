@@ -1,7 +1,9 @@
 """Runs inside the sandbox: downloads one free asset after its licence page was checked.
 
 Stand-alone script: python -I -S _asset.py URL SOURCE LICENCE OUT. The gateway only lets it reach the approved
-asset sites. SOURCE is the page that describes the asset; the claimed licence must be stated there. A ZIP file is
+asset sites. SOURCE is the page that describes the asset; the claimed licence must be stated there. Sites in MIXED host
+works under different licences: there only the licence field of the asset itself counts, and the page must link to the
+file. A ZIP file is
 unpacked into the directory OUT, and only harmless media types are kept. Provenance is written next to the asset.
 """
 import datetime
@@ -13,10 +15,17 @@ import re
 import sys
 import urllib.request
 import zipfile
+from urllib.parse import urlsplit
 
 LICENCES = {"CC0-1.0": r"\bCC0\b|Creative Commons Zero|public domain dedication",
             "CC-BY-4.0": r"CC[ -]BY(?: |-)4\.0|Creative Commons Attribution 4\.0|Attribution 4\.0 International",
+            "CC-BY-3.0": r"CC[ -]BY(?: |-)3\.0|Creative Commons Attribution 3\.0|Attribution 3\.0 (?:Unported|International)",
             "OFL-1.1": r"SIL Open Font Licen[sc]e|\bOFL\b"}
+# Host of the file -> host of its page, and the part of that page which names the licence of this very asset. Elsewhere such
+# pages mention other licences, e.g. in the names of collections, in comments and for suggested assets.
+MIXED = {"opengameart.org": ("opengameart.org", r'field-name-field-art-licenses[^>]*>(.*?)<div class="field field-name-'),
+         "static.poly.pizza": ("poly.pizza", r'"Licence":"([^"]*)"'),
+         "game-icons.net": ("game-icons.net", r'rel="license">([^<]*)<')}
 RESTRICTED = r"CC[ -]BY[ -](?:NC|ND)|Non-?Commercial|NoDeriv|Editorial use only|Personal use only"
 TYPES = (".glb", ".gltf", ".bin", ".obj", ".mtl", ".fbx", ".png", ".jpg", ".jpeg", ".webp", ".hdr", ".exr", ".ktx2",
          ".ogg", ".wav", ".mp3", ".m4a", ".ttf", ".otf", ".txt")
@@ -39,7 +48,15 @@ def fetch(url: str, limit: int) -> tuple[bytes, str]:
 
 def main() -> None:
     url, source, licence, out = sys.argv[1:5]
-    page = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", fetch(source, 8 * 1024 * 1024)[0].decode("utf-8", "replace")))
+    html = fetch(source, 8 * 1024 * 1024)[0].decode("utf-8", "replace")
+    title = re.search(r"<title[^>]*>(.*?)</title>", html, re.S)
+    if (host := urlsplit(url).hostname) in MIXED or urlsplit(source).hostname in {page for page, _ in MIXED.values()}:
+        home, field = MIXED.get(host, ("", ""))
+        found = re.findall(field, html, re.S) if home and home == urlsplit(source).hostname else []
+        if len(found) != 1 or urlsplit(url).path not in html:
+            stop(f"{source} is not the page of this file, or it does not state one licence for it")
+        html = found[0]
+    page = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html))
     stated = re.search(LICENCES[licence], page, re.I)
     if not stated:
         stop(f"{source} does not state {licence}")
@@ -77,7 +94,7 @@ def main() -> None:
             handle.write(content)
     evidence = page[max(0, stated.start() - 120):stated.end() + 120].strip()
     with open(record, "x", encoding="utf-8") as handle:
-        json.dump({"source": source, "url": url, "final_url": final, "licence": licence, "licence_evidence": evidence,
+        json.dump({"title": re.sub(r"\s+", " ", title[1]).strip()[:200] if title else "", "source": source, "url": url, "final_url": final, "licence": licence, "licence_evidence": evidence,
                    "retrieved": datetime.date.today().isoformat(), "sha256": hashlib.sha256(data).hexdigest(),
                    "files": sorted(os.path.relpath(n, os.path.dirname(record) or ".") for n in files)},
                   handle, indent=2, ensure_ascii=False)

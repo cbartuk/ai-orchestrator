@@ -32,7 +32,7 @@ from .sandbox import wrap
 
 PROXY_PORT = 3128
 MOUNT = "/run/orchestrator"
-RELAY, ASSET = f"{MOUNT}-relay.py", f"{MOUNT}-asset.py"
+RELAY, ASSET, IMAGE = f"{MOUNT}-relay.py", f"{MOUNT}-asset.py", f"{MOUNT}-image.py"
 _SSL, _GSS, _CANCEL = 80877103, 80877104, 80877102
 
 
